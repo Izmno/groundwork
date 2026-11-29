@@ -1,0 +1,91 @@
+// Package conf loads process configuration from environment variables into a
+// Go struct. The struct is the schema: field names, types, and struct tags
+// describe every variable. There is no separate config file format.
+//
+// # Names
+//
+// The environment variable for a field is an optional global prefix plus one
+// segment per struct level, joined with underscores and uppercased.
+//
+//	conf.Prefix("ORDERS") + field HTTP.ReadHeaderTimeout
+//	    -> ORDERS_HTTP_READ_HEADER_TIMEOUT
+//
+// A segment is the Go field name split on camel case. Acronyms stay together
+// (HTTPServer -> HTTP_SERVER, ReadHeaderTimeout -> READ_HEADER_TIMEOUT). An
+// all-caps run is split only when it is a sequence of well-known acronyms
+// such as DB, URL, HTTP, ID, or API (DBURL -> DB_URL). Anything else is left
+// intact; set the env tag when the guess is wrong. A trailing plural "s" stays
+// on the acronym (IDs -> IDS).
+//
+// The prefix is uppercased and hyphens become underscores. It is not split on
+// camel case, so pass "ORDERS" or "orders", not "orderService".
+//
+// # Tags
+//
+// The env tag is only the variable name. The conf tag is only behavior.
+// Keeping them apart leaves room for more behavior flags later.
+//
+//	env:"NAME"     replace this field's own segment; parents and the prefix stay
+//	env:"/NAME"    use NAME exactly, with no prefix and no parents
+//	env:"-"        ignore the field and its children
+//	env:",inline"  flatten a nested struct: it adds no name segment
+//	default:"..."  value used while the field is still at its zero value
+//	conf:"required,secret"
+//	desc:"..."     text for Describe, Markdown, and DotEnv
+//	sep:","        separator for slices and for map pairs (default ",")
+//	kv:":"         separator between a map key and its value (default ":")
+//
+// An anonymous embedded struct is flattened the same way as env:",inline".
+// Give it an env name when its fields should keep a segment.
+//
+// Unexported fields are ignored. Exported fields of an unexported embedded
+// struct are still visible, matching ordinary Go promotion.
+//
+// # Values
+//
+// Load reads the process environment. Tests should pass FromMap or FromLookup
+// so cases can run in parallel without mutating the process.
+//
+// A required field must be present in the environment. Zero values are valid:
+// false, 0, and an empty string all count as set. A default does not satisfy
+// required.
+//
+// Defaults fill fields that are still zero, so a value set in code before
+// LoadInto or ApplyDefaults is preserved. ApplyDefaults is exported for
+// constructors that want those defaults without reading the environment.
+// There is no way to tell a deliberate zero from an unset field; that is the
+// usual Go limitation.
+//
+// secret masks the value in errors and in Explain, and also reads NAME_FILE
+// when NAME itself is unset. The file's trailing newlines are removed. When
+// both are set, the variable wins.
+//
+// Supported field types are the basic kinds, time.Duration, time.Time
+// (RFC3339, fractional seconds allowed), url.URL and *url.URL, slog.Level,
+// slices, maps, pointers, encoding.TextUnmarshaler, and types registered with
+// WithDecoder. A defined type otherwise uses its underlying kind. slog.Level's
+// zero value is INFO. Level names are case-insensitive and a plain integer is
+// accepted.
+//
+// Slices and maps are comma-separated (a,b and k:v). There is no escape
+// syntax; change sep or kv when a value must contain the default separator.
+// The sep and kv tags accept any string except empty.
+//
+// A nil pointer to a struct stays nil when nothing in that subtree is set, has
+// a default, or is required. Otherwise Load allocates it.
+//
+// # Checking the result
+//
+// Every nested value whose type has Validate() error is checked. Pointer
+// receivers work. Load collects parse errors, missing required variables, and
+// validation errors in one pass and returns a single [*Error].
+//
+// Describe lists the schema. Explain prints the current values and where each
+// one came from (env, file, default, code, or unset). Both use the same names
+// as Load. Pass the same options, including FromMap, or Explain will look at
+// the process environment instead of the map you loaded from.
+//
+// Strict reports variables that start with the prefix but match no field, which
+// catches typos. Without a prefix, strict mode is only safe with FromMap,
+// because the process environment contains many unrelated variables.
+package conf

@@ -1,0 +1,164 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"reflect"
+	"time"
+)
+
+// Service is one part of a process.
+//
+// Start must return once the service is ready to work. The work itself
+// continues on goroutines owned by the service. Returning a nil error means
+// the service is running and Stop will be called later. Returning an error
+// means it is not running; Stop is not called for that service.
+//
+// Stop must return after the service has released its resources. It is only
+// called if Start returned nil. The context carries the caller's values and
+// a deadline that belongs to this service alone.
+type Service interface {
+	Start(ctx context.Context) error
+	Stop(ctx context.Context) error
+}
+
+// StopTimouter is implemented by a service that needs its own stop deadline.
+// A positive duration replaces the app-wide stop timeout for that service
+// only. Other services keep the full app-wide budget.
+type StopTimouter interface {
+	StopTimeout() time.Duration
+}
+
+// PanicError is returned when a service, hook, or background goroutine panics.
+// Stack is the goroutine stack captured at the panic.
+type PanicError struct {
+	Service string
+	Value   any
+	Stack   string
+}
+
+// Error describes the panic without the stack, which is logged separately.
+func (e *PanicError) Error() string {
+	if e == nil {
+		return "panic"
+	}
+	if e.Service == "" {
+		return fmt.Sprintf("panic: %v", e.Value)
+	}
+	return fmt.Sprintf("service %s panicked: %v", e.Service, e.Value)
+}
+
+// RunFunc adapts a blocking function to a Service.
+// Start launches fn and returns. Stop cancels the context passed to fn and
+// waits for it to return. A nil return, or context.Canceled after Stop,
+// does not shut the app down. Any other error does, and Run returns it.
+// A function that returns nil while the app is still running is logged and
+// otherwise ignored; the rest of the app keeps running.
+func RunFunc(name string, fn func(context.Context) error) Service {
+	if name == "" {
+		name = "runner"
+	}
+	return &runner{name: name, fn: fn}
+}
+
+// FromCloser adapts an already-open io.Closer.
+// Start checks that c is non-nil. Stop calls Close.
+func FromCloser(name string, c io.Closer) Service {
+	if name == "" {
+		name = serviceName(c)
+	}
+	return &closerService{name: name, c: c}
+}
+
+type runner struct {
+	name   string
+	fn     func(context.Context) error
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+func (r *runner) Name() string { return r.name }
+
+func (r *runner) Start(ctx context.Context) error {
+	if r.fn == nil {
+		return errors.New("nil function")
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	r.cancel = cancel
+	r.done = make(chan struct{})
+	go func() {
+		defer close(r.done)
+		err := catch(r.name, func() error { return r.fn(runCtx) })
+		if err == nil {
+			if runCtx.Err() == nil {
+				Logger(ctx).Warn("service returned before shutdown", "service", r.name)
+			}
+			return
+		}
+		if errors.Is(err, context.Canceled) && runCtx.Err() != nil {
+			return
+		}
+		Fail(ctx, err)
+	}()
+	return nil
+}
+
+func (r *runner) Stop(ctx context.Context) error {
+	if r.cancel != nil {
+		r.cancel()
+	}
+	if r.done == nil {
+		return nil
+	}
+	select {
+	case <-r.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+type closerService struct {
+	name string
+	c    io.Closer
+}
+
+func (c *closerService) Name() string { return c.name }
+
+func (c *closerService) Start(context.Context) error {
+	if c.c == nil {
+		return errors.New("nil closer")
+	}
+	return nil
+}
+
+func (c *closerService) Stop(context.Context) error {
+	if c.c == nil {
+		return errors.New("nil closer")
+	}
+	return c.c.Close()
+}
+
+func serviceName(svc any) string {
+	if svc == nil {
+		return "service"
+	}
+	if n, ok := svc.(interface{ Name() string }); ok {
+		if name := n.Name(); name != "" {
+			return name
+		}
+	}
+	t := reflect.TypeOf(svc)
+	if t == nil {
+		return "service"
+	}
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t.Name() != "" {
+		return t.Name()
+	}
+	return t.String()
+}
