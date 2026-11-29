@@ -1,0 +1,295 @@
+package conf
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"os"
+	"reflect"
+	"strings"
+
+	"github.com/Izmno/groundwork/internal/walk"
+)
+
+// Load decodes T from the environment, or from the source selected by opts.
+// T must be a struct, not a pointer. On error the returned value may be
+// partially filled; always check the error before using it.
+func Load[T any](opts ...Option) (T, error) {
+	var zero T
+	typ := reflect.TypeOf((*T)(nil)).Elem()
+	if typ.Kind() != reflect.Struct {
+		return zero, fmt.Errorf("conf: Load requires a struct type, got %s", typ)
+	}
+	var dst T
+	err := LoadInto(&dst, opts...)
+	return dst, err
+}
+
+// MustLoad is Load, panicking with the error when loading fails.
+// It is meant for short programs where a bad configuration should abort.
+func MustLoad[T any](opts ...Option) T {
+	v, err := Load[T](opts...)
+	if err != nil {
+		panic(err)
+	}
+	return v
+}
+
+// LoadInto decodes configuration into dst, which must be a non-nil pointer to
+// a struct. Fields that are already non-zero are preserved when the variable
+// is unset and a default would otherwise apply. A set variable always wins.
+func LoadInto(dst any, opts ...Option) error {
+	root, err := structPtr(dst)
+	if err != nil {
+		return err
+	}
+	s, err := newSettings(opts)
+	if err != nil {
+		return &Error{Problems: []Problem{{Op: OpTag, Msg: err.Error(), Err: err}}}
+	}
+	b := newBuilder(s)
+	b.build(root.Type())
+	ps := append([]Problem{}, b.problems...)
+	ps = append(ps, apply(root, &b.schema, s, true)...)
+	return problemsError(ps)
+}
+
+// ApplyDefaults writes default tags into dst without reading the environment.
+// Only fields that are still zero change, so constructors can pre-fill a value
+// and let the tag supply the rest. dst must be a non-nil pointer to a struct.
+// Required checks and Validate run during Load, not here.
+func ApplyDefaults(dst any) error {
+	root, err := structPtr(dst)
+	if err != nil {
+		return err
+	}
+	s, err := newSettings(nil)
+	if err != nil {
+		return err
+	}
+	b := newBuilder(s)
+	b.build(root.Type())
+	ps := append([]Problem{}, b.problems...)
+	ps = append(ps, apply(root, &b.schema, s, false)...)
+	return problemsError(ps)
+}
+
+func structPtr(dst any) (reflect.Value, error) {
+	if dst == nil {
+		return reflect.Value{}, fmt.Errorf("conf: nil destination")
+	}
+	rv := reflect.ValueOf(dst)
+	if rv.Kind() != reflect.Pointer || rv.IsNil() {
+		return reflect.Value{}, fmt.Errorf("conf: destination must be a non-nil pointer to a struct")
+	}
+	elem := rv.Elem()
+	if elem.Kind() != reflect.Struct {
+		return reflect.Value{}, fmt.Errorf("conf: destination must be a pointer to a struct, got %s", elem.Kind())
+	}
+	return elem, nil
+}
+
+// apply fills root. When useEnv is false, only defaults are applied.
+func apply(root reflect.Value, sch *schema, s *settings, useEnv bool) []Problem {
+	dec := decoder{custom: s.decoders}
+	var ps []Problem
+	for _, f := range sch.leaves {
+		if f.broken || !f.hasDef {
+			continue
+		}
+		cur, ok := walk.Lookup(root, f.index)
+		if ok && !cur.IsZero() {
+			continue
+		}
+		val, err := dec.decode(f.def, f.typ, f.sep, f.kv)
+		if err != nil {
+			ps = append(ps, parseProblem(f, f.def, err))
+			continue
+		}
+		if err := walk.Set(root, f.index, val); err != nil {
+			ps = append(ps, Problem{Op: OpParse, Env: f.env, Path: f.path, Msg: err.Error(), Err: err})
+		}
+	}
+	if !useEnv {
+		return ps
+	}
+	for _, f := range sch.leaves {
+		if f.broken {
+			continue
+		}
+		raw, ok, err := lookupLeaf(s, f)
+		if err != nil {
+			ps = append(ps, fileProblem(f, err))
+			continue
+		}
+		if !ok {
+			continue
+		}
+		val, err := dec.decode(raw, f.typ, f.sep, f.kv)
+		if err != nil {
+			ps = append(ps, parseProblem(f, raw, err))
+			continue
+		}
+		if err := walk.Set(root, f.index, val); err != nil {
+			ps = append(ps, Problem{Op: OpParse, Env: f.env, Path: f.path, Msg: err.Error(), Err: err})
+		}
+	}
+	for _, f := range sch.leaves {
+		if f.broken || !f.required {
+			continue
+		}
+		if !leafPresent(s, f) {
+			ps = append(ps, Problem{
+				Op:   OpRequired,
+				Env:  f.env,
+				Path: f.path,
+				Msg:  "required variable is not set",
+			})
+		}
+	}
+	ps = append(ps, validateGroups(root, sch.groups)...)
+	ps = append(ps, strictProblems(s, sch)...)
+	return ps
+}
+
+func lookupLeaf(s *settings, f *leaf) (raw string, ok bool, err error) {
+	if v, found := s.lookup(f.env); found {
+		return v, true, nil
+	}
+	if !f.secret {
+		return "", false, nil
+	}
+	path, found := s.lookup(f.env + "_FILE")
+	if !found {
+		return "", false, nil
+	}
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return "", true, fmt.Errorf("%s_FILE is empty", f.env)
+	}
+	text, readErr := readSecretFile(path)
+	if readErr != nil {
+		return "", true, fmt.Errorf("cannot read %q: %w", path, readErr)
+	}
+	return text, true, nil
+}
+
+func leafPresent(s *settings, f *leaf) bool {
+	if _, ok := s.lookup(f.env); ok {
+		return true
+	}
+	if f.secret {
+		if _, ok := s.lookup(f.env + "_FILE"); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func readSecretFile(path string) (string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	return string(bytes.TrimRight(b, "\r\n")), nil
+}
+
+func parseProblem(f *leaf, raw string, err error) Problem {
+	if f.secret {
+		return Problem{
+			Op:     OpParse,
+			Env:    f.env,
+			Path:   f.path,
+			Value:  SecretMask,
+			Secret: true,
+			Msg:    fmt.Sprintf("cannot parse value as %s", f.typ),
+		}
+	}
+	return Problem{
+		Op:    OpParse,
+		Env:   f.env,
+		Path:  f.path,
+		Value: raw,
+		Msg:   fmt.Sprintf("cannot parse %q as %s: %s", raw, f.typ, err.Error()),
+		Err:   err,
+	}
+}
+
+func fileProblem(f *leaf, err error) Problem {
+	return Problem{
+		Op:     OpFile,
+		Env:    f.env + "_FILE",
+		Path:   f.path,
+		Secret: true,
+		Msg:    err.Error(),
+		Err:    err,
+	}
+}
+
+func validateGroups(root reflect.Value, groups []group) []Problem {
+	var ps []Problem
+	for _, g := range groups {
+		var v reflect.Value
+		if g.root {
+			v = root
+		} else {
+			fv, ok := walk.Lookup(root, g.index)
+			if !ok {
+				continue
+			}
+			v = fv
+		}
+		err := callValidate(v)
+		if err == nil {
+			continue
+		}
+		var ce *Error
+		if errors.As(err, &ce) {
+			ps = append(ps, ce.Problems...)
+			continue
+		}
+		ps = append(ps, Problem{
+			Op:   OpValidate,
+			Env:  g.env,
+			Path: g.path,
+			Msg:  err.Error(),
+			Err:  err,
+		})
+	}
+	return ps
+}
+
+func callValidate(v reflect.Value) error {
+	if !v.IsValid() {
+		return nil
+	}
+	if v.Kind() == reflect.Pointer {
+		if v.IsNil() {
+			return nil
+		}
+		if ok, err := invokeValidator(v); ok {
+			return err
+		}
+		v = v.Elem()
+	}
+	if ok, err := invokeValidator(v); ok {
+		return err
+	}
+	if v.CanAddr() {
+		if ok, err := invokeValidator(v.Addr()); ok {
+			return err
+		}
+	}
+	return nil
+}
+
+func invokeValidator(v reflect.Value) (bool, error) {
+	if !v.IsValid() || !v.CanInterface() {
+		return false, nil
+	}
+	val, ok := v.Interface().(Validator)
+	if !ok {
+		return false, nil
+	}
+	return true, val.Validate()
+}

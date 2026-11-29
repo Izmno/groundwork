@@ -1,0 +1,350 @@
+package conf
+
+import (
+	"fmt"
+	"net/url"
+	"reflect"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Izmno/groundwork/internal/walk"
+)
+
+// Field is one value discovered from a struct. It is a leaf: nested structs
+// are expanded rather than listed on their own.
+type Field struct {
+	// Env is the environment variable name.
+	Env string
+	// Path is the Go field path from the root, such as "DB.URL".
+	// Names of flattened anonymous structs are omitted. A named struct marked
+	// inline keeps its Go path and drops only the environment segment.
+	Path string
+	// Type is the Go type, such as "time.Duration" or "*url.URL".
+	Type string
+	// Default is the raw default tag. It is meaningful when HasDefault is set,
+	// including when the tag itself is empty.
+	Default string
+	// HasDefault reports whether a default tag is present.
+	HasDefault bool
+	// Required reports whether the variable must be present.
+	Required bool
+	// Secret reports whether the value is masked and may be read from Env_FILE.
+	Secret bool
+	// Description is the desc tag.
+	Description string
+}
+
+// Source says where Explain believes a value came from.
+// Explain infers this by comparing the current value with the environment and
+// the default tag. A pre-filled value that happens to equal the default is
+// reported as default.
+type Source string
+
+const (
+	// SourceEnv means the variable itself is set.
+	SourceEnv Source = "env"
+	// SourceFile means a secret was taken from the NAME_FILE variable.
+	SourceFile Source = "file"
+	// SourceDefault means the value matches the default tag and no variable is set.
+	SourceDefault Source = "default"
+	// SourceCode means the value is non-zero, matches no default, and no variable is set.
+	SourceCode Source = "code"
+	// SourceUnset means the value is zero and neither a variable nor a matching default applies.
+	SourceUnset Source = "unset"
+)
+
+// Binding is one field together with its current value and inferred source.
+// Secret values are already masked.
+type Binding struct {
+	Env    string
+	Path   string
+	Type   string
+	Value  string
+	Source Source
+	Secret bool
+}
+
+// Describe lists the leaf fields of T. T must be a struct.
+// Pass Prefix and WithDecoder when they change names or which types are leaves.
+func Describe[T any](opts ...Option) ([]Field, error) {
+	typ := reflect.TypeOf((*T)(nil)).Elem()
+	if typ.Kind() != reflect.Struct {
+		return nil, fmt.Errorf("conf: Describe requires a struct type, got %s", typ)
+	}
+	s, sch, err := schemaFor(typ, opts)
+	if err != nil {
+		return nil, err
+	}
+	_ = s
+	return fieldsOf(sch), nil
+}
+
+// Inspect explains each leaf of v, which may be a struct or a pointer to one.
+// opts should match the options used to load v.
+func Inspect(v any, opts ...Option) ([]Binding, error) {
+	root, err := structValue(v)
+	if err != nil {
+		return nil, err
+	}
+	s, sch, err := schemaFor(root.Type(), opts)
+	if err != nil {
+		return nil, err
+	}
+	dec := decoder{custom: s.decoders}
+	out := make([]Binding, 0, len(sch.leaves))
+	for _, f := range sch.leaves {
+		if f.broken {
+			continue
+		}
+		cur, ok := walk.Lookup(root, f.index)
+		binding := Binding{
+			Env:    f.env,
+			Path:   f.path,
+			Type:   f.typ.String(),
+			Source: sourceOf(s, dec, f, cur, ok),
+			Secret: f.secret,
+		}
+		if f.secret {
+			binding.Value = SecretMask
+		} else if !ok {
+			binding.Value = "<nil>"
+		} else {
+			binding.Value = formatValue(cur)
+		}
+		out = append(out, binding)
+	}
+	return out, nil
+}
+
+// Explain renders Inspect as one line per field:
+//
+//	[env] ORDERS_PORT (HTTP.Port) = 8080
+//	[file] ORDERS_TOKEN (Token) = *****
+func Explain(v any, opts ...Option) (string, error) {
+	bindings, err := Inspect(v, opts...)
+	if err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	for i, item := range bindings {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		fmt.Fprintf(&b, "[%s] %s (%s) = %s", item.Source, item.Env, item.Path, item.Value)
+	}
+	return b.String(), nil
+}
+
+// Markdown renders Describe as a table suitable for a README.
+func Markdown[T any](opts ...Option) (string, error) {
+	fields, err := Describe[T](opts...)
+	if err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	b.WriteString("| Variable | Type | Required | Secret | Default | Description |\n")
+	b.WriteString("| --- | --- | --- | --- | --- | --- |\n")
+	for _, f := range fields {
+		fmt.Fprintf(&b, "| `%s` | `%s` | %s | %s | %s | %s |\n",
+			f.Env,
+			strings.ReplaceAll(f.Type, "|", "\\|"),
+			yesNo(f.Required),
+			yesNo(f.Secret),
+			markdownDefault(f),
+			escapeCell(f.Description),
+		)
+	}
+	return b.String(), nil
+}
+
+// DotEnv renders Describe as the body of a .env.example file.
+// Secret defaults are omitted so the sample does not contain them.
+func DotEnv[T any](opts ...Option) (string, error) {
+	fields, err := Describe[T](opts...)
+	if err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	for i, f := range fields {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		if f.Description != "" {
+			for _, line := range strings.Split(f.Description, "\n") {
+				fmt.Fprintf(&b, "# %s\n", line)
+			}
+		}
+		fmt.Fprintf(&b, "# type: %s", f.Type)
+		if f.Required {
+			b.WriteString(" required")
+		}
+		if f.Secret {
+			b.WriteString(" secret")
+		}
+		b.WriteByte('\n')
+		val := ""
+		if f.HasDefault && !f.Secret {
+			val = f.Default
+		}
+		fmt.Fprintf(&b, "%s=%s\n", f.Env, val)
+	}
+	return b.String(), nil
+}
+
+func schemaFor(t reflect.Type, opts []Option) (*settings, *schema, error) {
+	s, err := newSettings(opts)
+	if err != nil {
+		return nil, nil, &Error{Problems: []Problem{{Op: OpTag, Msg: err.Error(), Err: err}}}
+	}
+	b := newBuilder(s)
+	b.build(t)
+	if err := problemsError(b.problems); err != nil {
+		return nil, nil, err
+	}
+	return s, &b.schema, nil
+}
+
+func fieldsOf(sch *schema) []Field {
+	out := make([]Field, 0, len(sch.leaves))
+	for _, f := range sch.leaves {
+		if f.broken {
+			continue
+		}
+		out = append(out, Field{
+			Env:         f.env,
+			Path:        f.path,
+			Type:        f.typ.String(),
+			Default:     f.def,
+			HasDefault:  f.hasDef,
+			Required:    f.required,
+			Secret:      f.secret,
+			Description: f.desc,
+		})
+	}
+	return out
+}
+
+func sourceOf(s *settings, dec decoder, f *leaf, cur reflect.Value, ok bool) Source {
+	if _, found := s.lookup(f.env); found {
+		return SourceEnv
+	}
+	if f.secret {
+		if _, found := s.lookup(f.env + "_FILE"); found {
+			return SourceFile
+		}
+	}
+	if f.hasDef && ok && matchesDefault(dec, f, cur) {
+		return SourceDefault
+	}
+	if !ok || cur.IsZero() {
+		return SourceUnset
+	}
+	return SourceCode
+}
+
+func matchesDefault(dec decoder, f *leaf, cur reflect.Value) bool {
+	want, err := dec.decode(f.def, f.typ, f.sep, f.kv)
+	if err != nil || !cur.IsValid() || !cur.CanInterface() || !want.IsValid() {
+		return false
+	}
+	return reflect.DeepEqual(cur.Interface(), want.Interface())
+}
+
+func formatValue(v reflect.Value) string {
+	if !v.IsValid() {
+		return "<nil>"
+	}
+	for v.Kind() == reflect.Pointer {
+		if v.IsNil() {
+			return "<nil>"
+		}
+		if !v.Elem().CanInterface() && v.Elem().Kind() == reflect.Struct {
+			return "<unavailable>"
+		}
+		v = v.Elem()
+	}
+	if !v.CanInterface() {
+		return "<unavailable>"
+	}
+	switch v.Kind() {
+	case reflect.String:
+		return strconv.Quote(v.String())
+	case reflect.Slice, reflect.Array:
+		if v.Kind() == reflect.Slice && v.IsNil() {
+			return "<nil>"
+		}
+		parts := make([]string, v.Len())
+		for i := 0; i < v.Len(); i++ {
+			parts[i] = formatValue(v.Index(i))
+		}
+		return "[" + strings.Join(parts, ", ") + "]"
+	case reflect.Map:
+		if v.IsNil() {
+			return "<nil>"
+		}
+		keys := v.MapKeys()
+		sort.Slice(keys, func(i, j int) bool {
+			return fmt.Sprint(keys[i].Interface()) < fmt.Sprint(keys[j].Interface())
+		})
+		parts := make([]string, len(keys))
+		for i, key := range keys {
+			parts[i] = formatValue(key) + ":" + formatValue(v.MapIndex(key))
+		}
+		return "{" + strings.Join(parts, ", ") + "}"
+	}
+	switch v.Type() {
+	case timeType:
+		t := v.Interface().(time.Time)
+		if t.IsZero() {
+			return "0001-01-01T00:00:00Z"
+		}
+		return t.Format(time.RFC3339Nano)
+	case urlType:
+		u := v.Interface().(url.URL)
+		return strconv.Quote(u.String())
+	default:
+		return fmt.Sprint(v.Interface())
+	}
+}
+
+func structValue(v any) (reflect.Value, error) {
+	if v == nil {
+		return reflect.Value{}, fmt.Errorf("conf: nil value")
+	}
+	rv := reflect.ValueOf(v)
+	if rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return reflect.Value{}, fmt.Errorf("conf: nil pointer")
+		}
+		rv = rv.Elem()
+	}
+	if rv.Kind() != reflect.Struct {
+		return reflect.Value{}, fmt.Errorf("conf: expected a struct, got %s", rv.Kind())
+	}
+	return rv, nil
+}
+
+func yesNo(v bool) string {
+	if v {
+		return "yes"
+	}
+	return ""
+}
+
+func markdownDefault(f Field) string {
+	if !f.HasDefault {
+		return ""
+	}
+	if f.Secret {
+		return "`" + SecretMask + "`"
+	}
+	return "`" + strings.ReplaceAll(f.Default, "`", "'") + "`"
+}
+
+func escapeCell(s string) string {
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "|", "\\|")
+	return s
+}

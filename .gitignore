@@ -1,0 +1,37 @@
+# Binaries and build output
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+/bin/
+/dist/
+*.test
+
+# Coverage and profiles
+*.out
+*.coverprofile
+coverage.txt
+coverage.html
+cpu.prof
+mem.prof
+
+# Go workspace (this repo is a single module)
+go.work
+go.work.sum
+vendor/
+
+# Local environment
+.env
+.env.*
+!.env.example
+
+# Editor and OS
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+
+# Lint cache
+.golangci-cache/

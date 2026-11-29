@@ -1,0 +1,26 @@
+// Package app runs the parts of a process and stops them again.
+//
+// A Service starts in registration order and stops in exact reverse order.
+// Stop keeps going when a service fails, and each service gets its own stop
+// deadline so a slow one cannot spend the budget of the services waiting
+// behind it. Startup is simpler: the first Start error stops the sequence,
+// and everything that already started is stopped.
+//
+// Run blocks until the context is canceled, a signal arrives, or a service
+// fails. The failure may be a Runner returning an error, a panic, or a call
+// to Fail from a goroutine started with the context Run passed to Start.
+// A second signal forces the process to exit.
+//
+// Packages that integrate a component should return an Option. The option
+// adds services and hooks, so a main function can enable them in one line:
+//
+//	func main() {
+//	    app.Main(func(ctx context.Context, a *app.App) error {
+//	        cfg, err := conf.Load[Config]()
+//	        if err != nil {
+//	            return err
+//	        }
+//	        return a.Run(ctx)
+//	    }, postgres.Enable(cfg), httpserver.Enable(cfg))
+//	}
+package app
