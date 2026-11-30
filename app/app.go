@@ -21,6 +21,14 @@ var ErrNilContext = errors.New("app: nil context")
 // returns. A later Run, after the previous one has finished, is allowed.
 var ErrRunning = errors.New("app: run is already in progress")
 
+// ErrStartupAborted is returned when a signal or a canceled Run context
+// interrupts a Start or a startup hook before the app reaches StateRunning.
+// Services that had already started are stopped first.
+//
+// A signal or a canceled context after the app is running is a clean
+// shutdown. Run returns nil in that case, unless Stop itself fails.
+var ErrStartupAborted = errors.New("app: startup aborted")
+
 // App is a process made of services and hooks.
 // Register everything before Run. Add during Run does not affect that Run.
 // Methods are safe to call from more than one goroutine; Run itself must not
@@ -105,13 +113,22 @@ func (a *App) setState(s State) { a.state.Store(int32(s)) }
 // Run starts services and blocks until shutdown completes.
 //
 // Shutdown begins when ctx is canceled, a configured signal arrives, or a
-// service fails. The context passed to Stop keeps the values from ctx and is
-// not canceled when ctx is; each service has its own deadline. A second
-// signal exits the process with status 1.
+// service fails. Signals are watched from the start of Run. A signal or a
+// canceled ctx during startup cancels the in-flight Start or hook, stops
+// services that already started, and returns ErrStartupAborted. After the
+// app is running, the same events are a clean shutdown.
+//
+// The context passed to Stop keeps the values from ctx and is not canceled
+// when ctx is; each service has its own deadline. A second signal exits the
+// process with status 1.
+//
+// WithDrainDelay pauses in StateDraining before services stop. Canceling ctx,
+// or a signal, during that pause ends it and stopping continues. The cancel
+// or signal that started the shutdown does not shorten the pause.
 //
 // A clean shutdown returns nil. A service failure is returned as-is when
 // every Stop call succeeds, so errors.Is can see it. Stop errors are joined
-// onto that failure.
+// onto that failure, and so is ErrStartupAborted.
 func (a *App) Run(ctx context.Context) (err error) {
 	if ctx == nil {
 		return ErrNilContext
@@ -208,49 +225,72 @@ func (a *App) run(ctx context.Context) error {
 			failCh <- err
 		})
 	}
-	// WithoutCancel keeps the caller's values but not its cancellation. Services
-	// keep running through the drain; Run cancels svcCtx only when Stop begins.
+	// WithoutCancel keeps the caller's values but not its cancellation. A
+	// service that has started keeps this context through the drain; Run
+	// cancels it when Stop begins. An in-flight Start or hook gets a child
+	// that is also canceled when ctx is canceled or a signal arrives, so a
+	// blocked startup can return.
 	svcCtx, svcCancel := context.WithCancel(withRuntime(context.WithoutCancel(ctx), &runtimeState{
 		fail:   fail,
 		logger: logger,
 	}))
 	defer svcCancel()
 
+	// Install the handler before any hook or service runs. A signal during
+	// Start would otherwise use the process default and exit without Stop.
+	w, stopWatch := beginWatch(ctx, cfg, logger)
+	defer stopWatch()
+
 	a.setState(StateStarting)
-	if err := runHooks(svcCtx, cfg.beforeStart, cfg.startTimeout, false, logger); err != nil {
+	aborted, err := w.interruptible(svcCtx, func(ctx context.Context) error {
+		return runHooks(ctx, cfg.beforeStart, cfg.startTimeout, false, logger)
+	})
+	if err != nil {
+		if aborted {
+			logStartupAbort(logger, w, err)
+			a.setState(StateStopped)
+			return w.abortError()
+		}
 		logger.Error("startup hook failed", "err", err)
 		a.setState(StateStopped)
 		return err
 	}
 
-	started, cause := a.startAll(svcCtx, cfg, failCh)
+	started, cause := a.startAll(svcCtx, cfg, failCh, w)
 	reachedRunning := cause == nil
 	if reachedRunning {
-		// Install the signal handler before announcing running so a signal
-		// cannot arrive in the gap and use the process default disposition.
-		watchCtx, watchCancel := context.WithCancel(context.Background())
-		defer watchCancel()
-		var first <-chan os.Signal
-		if len(cfg.signals) > 0 {
-			first = watchSignals(watchCtx, cfg.signals, cfg.notify, cfg.stopNotify, cfg.exit, logger)
-		}
 		a.setState(StateRunning)
 		logger.Info("running", "services", len(started))
-		if err := waitForShutdown(ctx, failCh, first, logger); err != nil {
+		if err := waitForShutdown(failCh, w, logger); err != nil {
 			cause = err
 		}
 	}
-	stopErr := a.stopAll(ctx, svcCancel, started, cfg, reachedRunning)
+	stopErr := a.stopAll(ctx, svcCancel, started, cfg, reachedRunning, w)
 	a.setState(StateStopped)
 	return joinErr(cause, stopErr)
 }
 
-func (a *App) startAll(ctx context.Context, cfg snapshot, failCh <-chan error) ([]Service, error) {
+func logStartupAbort(logger *slog.Logger, w *shutdownWatch, err error) {
+	if sig := w.signal(); sig != nil {
+		logger.Info("shutdown requested", "signal", sig.String(), "phase", "startup", "err", err)
+		return
+	}
+	logger.Info("shutdown requested", "reason", "context canceled", "phase", "startup", "err", err)
+}
+
+func (a *App) startAll(ctx context.Context, cfg snapshot, failCh <-chan error, w *shutdownWatch) ([]Service, error) {
 	var started []Service
 	for _, svc := range cfg.services {
 		name := serviceName(svc)
 		cfg.logger.Info("starting", "service", name)
-		if err := startOne(ctx, svc, cfg.startTimeout, cfg.stopTimeout, cfg.logger); err != nil {
+		aborted, err := w.interruptible(ctx, func(ctx context.Context) error {
+			return startOne(ctx, svc, cfg.startTimeout, cfg.stopTimeout, cfg.logger)
+		})
+		if err != nil {
+			if aborted {
+				logStartupAbort(cfg.logger, w, err)
+				return started, w.abortError()
+			}
 			cfg.logger.Error("start failed", "service", name, "err", err)
 			return started, err
 		}
@@ -260,7 +300,14 @@ func (a *App) startAll(ctx context.Context, cfg snapshot, failCh <-chan error) (
 			return started, err
 		}
 	}
-	if err := runHooks(ctx, cfg.afterStart, cfg.startTimeout, false, cfg.logger); err != nil {
+	aborted, err := w.interruptible(ctx, func(ctx context.Context) error {
+		return runHooks(ctx, cfg.afterStart, cfg.startTimeout, false, cfg.logger)
+	})
+	if err != nil {
+		if aborted {
+			logStartupAbort(cfg.logger, w, err)
+			return started, w.abortError()
+		}
 		cfg.logger.Error("startup hook failed", "err", err)
 		return started, err
 	}
@@ -270,20 +317,30 @@ func (a *App) startAll(ctx context.Context, cfg snapshot, failCh <-chan error) (
 	return started, nil
 }
 
-func (a *App) stopAll(ctx context.Context, cancelServices context.CancelFunc, started []Service, cfg snapshot, reachedRunning bool) error {
+func (a *App) stopAll(ctx context.Context, cancelServices context.CancelFunc, started []Service, cfg snapshot, reachedRunning bool, w *shutdownWatch) error {
+	a.setState(StateDraining)
 	if reachedRunning && cfg.drainDelay > 0 {
-		a.setState(StateDraining)
 		cfg.logger.Info("draining", "delay", cfg.drainDelay.String())
-		timer := time.NewTimer(cfg.drainDelay)
-		<-timer.C
-	} else {
-		a.setState(StateDraining)
+		if sig, byCancel, early := w.waitDrain(cfg.drainDelay); early {
+			logDrainInterrupt(cfg.logger, sig, byCancel)
+		}
 	}
 	// Services keep running through the drain. Cancel their start context
 	// only once Stop is about to run.
 	cancelServices()
 	a.setState(StateStopping)
 	return a.stopStarted(ctx, context.WithoutCancel(ctx), started, cfg)
+}
+
+func logDrainInterrupt(logger *slog.Logger, sig os.Signal, byCancel bool) {
+	switch {
+	case sig != nil:
+		logger.Info("drain interrupted", "signal", sig.String())
+	case byCancel:
+		logger.Info("drain interrupted", "reason", "context canceled")
+	default:
+		logger.Info("drain interrupted")
+	}
 }
 
 func (a *App) stopStarted(ctx, base context.Context, started []Service, cfg snapshot) error {

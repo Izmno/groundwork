@@ -85,7 +85,7 @@ A `Service` starts and, later, stops. `Start` returns when the service is ready;
 
 Services start in registration order and stop in reverse. A start error stops the sequence and stops what already started. A stop error does not skip the rest. Each service gets its own stop deadline (15s by default, or `StopTimeout()` on the service), so one slow `Stop` cannot use up the others.
 
-`Run` returns when the context is canceled, `SIGINT`/`SIGTERM` arrives, or a service fails. Failure includes a runner's error, a recovered panic, and `app.Fail` / `app.Go`. A second signal exits the process. `WithDrainDelay` moves the state to `draining` before anything is stopped, which is the hook a readiness probe would use. `State()` reports the phase. The context passed to `Stop` keeps the caller's values and is not already canceled.
+`Run` returns when the context is canceled, `SIGINT`/`SIGTERM` arrives, or a service fails. Signals are watched from the start of `Run`, so a signal or a canceled context during startup cancels the in-flight `Start` or hook, stops services that already started, and returns `ErrStartupAborted`. After the app is running, those same events are a clean shutdown. Failure includes a runner's error, a recovered panic, and `app.Fail` / `app.Go`. A second signal exits the process. `WithDrainDelay` moves the state to `draining` before anything is stopped, which is the hook a readiness probe would use. Canceling the context or a signal during that wait ends it early; the request that started the shutdown does not. `State()` reports the phase. The context passed to `Stop` keeps the caller's values and is not already canceled.
 
 ```go
 a := app.New(

@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"os"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -165,7 +167,7 @@ func watchSignals(ctx context.Context, sigs []os.Signal, notify func(chan<- os.S
 	return first
 }
 
-func waitForShutdown(ctx context.Context, failCh <-chan error, first <-chan os.Signal, logger *slog.Logger) error {
+func waitForShutdown(failCh <-chan error, w *shutdownWatch, logger *slog.Logger) error {
 	if err := takeErr(failCh); err != nil {
 		logger.Info("shutdown requested", "reason", "failure")
 		return err
@@ -174,21 +176,245 @@ func waitForShutdown(ctx context.Context, failCh <-chan error, first <-chan os.S
 	case err := <-failCh:
 		logger.Info("shutdown requested", "reason", "failure")
 		return err
-	case <-ctx.Done():
+	case <-w.notify:
 		if err := takeErr(failCh); err != nil {
 			logger.Info("shutdown requested", "reason", "failure")
 			return err
+		}
+		if sig := w.signal(); sig != nil {
+			logger.Info("shutdown requested", "signal", sig.String())
+			return nil
 		}
 		logger.Info("shutdown requested", "reason", "context canceled")
 		return nil
-	case sig := <-first:
-		if err := takeErr(failCh); err != nil {
-			logger.Info("shutdown requested", "reason", "failure")
-			return err
+	}
+}
+
+// shutdownWatch is the single reader of the Run context and the first OS
+// signal for one Run. It is installed before startup so a signal cannot fall
+// through to the process default while Start is still blocked. After the
+// first request it keeps watching the other source so a later cancel or
+// signal can cut a drain delay short.
+type shutdownWatch struct {
+	ctx     context.Context
+	signals <-chan os.Signal
+
+	notify   chan struct{} // closed on the first cancel or signal
+	escalate chan struct{} // closed when the other source fires afterwards
+	done     chan struct{} // closed when Run returns
+
+	mu        sync.Mutex
+	got       bool
+	sig       os.Signal
+	byCancel  bool
+	escSig    os.Signal
+	escCancel bool
+}
+
+func newShutdownWatch(ctx context.Context, signals <-chan os.Signal) *shutdownWatch {
+	w := &shutdownWatch{
+		ctx:      ctx,
+		signals:  signals,
+		notify:   make(chan struct{}),
+		escalate: make(chan struct{}),
+		done:     make(chan struct{}),
+	}
+	go w.loop()
+	return w
+}
+
+func beginWatch(ctx context.Context, cfg snapshot, logger *slog.Logger) (*shutdownWatch, func()) {
+	watchCtx, watchCancel := context.WithCancel(context.Background())
+	var first <-chan os.Signal
+	if len(cfg.signals) > 0 {
+		first = watchSignals(watchCtx, cfg.signals, cfg.notify, cfg.stopNotify, cfg.exit, logger)
+	}
+	w := newShutdownWatch(ctx, first)
+	return w, func() {
+		w.stop()
+		watchCancel()
+	}
+}
+
+func (w *shutdownWatch) loop() {
+	select {
+	case <-w.done:
+		return
+	case <-w.ctx.Done():
+		w.recordCancel()
+		close(w.notify)
+		w.waitForSignal()
+	case sig := <-w.signals:
+		w.recordSignal(sig)
+		close(w.notify)
+		w.waitForCancel()
+	}
+}
+
+// waitForSignal notes a signal that arrives after the Run context already
+// requested shutdown. A nil signal channel means signals are disabled.
+func (w *shutdownWatch) waitForSignal() {
+	if w.signals == nil {
+		<-w.done
+		return
+	}
+	select {
+	case <-w.done:
+	case sig := <-w.signals:
+		w.mu.Lock()
+		w.escSig = sig
+		w.mu.Unlock()
+		close(w.escalate)
+	}
+}
+
+// waitForCancel notes cancellation of the Run context after a signal already
+// requested shutdown.
+func (w *shutdownWatch) waitForCancel() {
+	select {
+	case <-w.done:
+	case <-w.ctx.Done():
+		w.mu.Lock()
+		w.escCancel = true
+		w.mu.Unlock()
+		close(w.escalate)
+	}
+}
+
+// waitDrain waits for d, or returns early when shutdown is escalated.
+// The request that already started shutdown does not end the wait. When
+// nothing has been requested yet, which is a shutdown caused by a service
+// failure, the first cancel or signal does.
+// A true early result says which one arrived.
+func (w *shutdownWatch) waitDrain(d time.Duration) (sig os.Signal, byCancel bool, early bool) {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	already := w.fired()
+	ch := w.notify
+	if already {
+		ch = w.escalate
+	}
+	select {
+	case <-timer.C:
+		return nil, false, false
+	case <-w.done:
+		return nil, false, false
+	case <-ch:
+		if already {
+			return w.escalation()
 		}
-		logger.Info("shutdown requested", "signal", sig.String())
+		if sig = w.signal(); sig != nil {
+			return sig, false, true
+		}
+		return nil, true, true
+	}
+}
+
+func (w *shutdownWatch) escalation() (os.Signal, bool, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.escCancel {
+		return nil, true, true
+	}
+	return w.escSig, false, true
+}
+
+func (w *shutdownWatch) recordCancel() {
+	w.mu.Lock()
+	w.got = true
+	w.byCancel = true
+	w.mu.Unlock()
+}
+
+func (w *shutdownWatch) recordSignal(sig os.Signal) {
+	w.mu.Lock()
+	w.got = true
+	w.sig = sig
+	w.mu.Unlock()
+}
+
+func (w *shutdownWatch) stop() { close(w.done) }
+
+func (w *shutdownWatch) fired() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.got
+}
+
+// signal returns the signal that requested shutdown, or nil when the Run
+// context was canceled or nothing has requested shutdown yet.
+func (w *shutdownWatch) signal() os.Signal {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.got || w.byCancel {
 		return nil
 	}
+	return w.sig
+}
+
+func (w *shutdownWatch) abortError() error {
+	if sig := w.signal(); sig != nil {
+		return fmt.Errorf("%w: signal %s", ErrStartupAborted, sig)
+	}
+	return fmt.Errorf("%w: context canceled", ErrStartupAborted)
+}
+
+// interruptible runs fn with a child of parent.
+//
+// The child is canceled when the Run context is canceled or a signal arrives
+// while fn is in progress, including when that has already happened. A nil
+// error leaves the child open until parent is canceled, so a service can keep
+// the context Start passed it. aborted is true when fn returned a context
+// error because of that cancellation: startup stops, and services that
+// already started are stopped.
+func (w *shutdownWatch) interruptible(parent context.Context, fn func(context.Context) error) (aborted bool, err error) {
+	ctx, cancel := context.WithCancel(parent)
+	keep := false
+	defer func() {
+		if keep {
+			// Parent cancellation still ends the child. Until then the
+			// service owns this context.
+			context.AfterFunc(parent, cancel)
+			return
+		}
+		cancel()
+	}()
+
+	done := make(chan struct{})
+	defer close(done)
+	// stopped wins the race between "fn succeeded, keep the context" and
+	// "a shutdown arrived, cancel it".
+	var stopped atomic.Bool
+	if w.fired() {
+		stopped.Store(true)
+		cancel()
+	} else {
+		go func() {
+			select {
+			case <-done:
+			case <-w.notify:
+				if stopped.CompareAndSwap(false, true) {
+					cancel()
+				}
+			}
+		}()
+	}
+
+	err = fn(ctx)
+	if err != nil {
+		aborted = w.fired() && isContextErr(err)
+		return aborted, err
+	}
+	if ctx.Err() == nil && !w.fired() && stopped.CompareAndSwap(false, true) {
+		if ctx.Err() == nil && !w.fired() {
+			keep = true
+		}
+	}
+	return false, nil
+}
+
+func isContextErr(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 func takeErr(ch <-chan error) error {
