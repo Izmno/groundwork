@@ -71,7 +71,7 @@ func wrapStart(name string, logger *slog.Logger, err error) error {
 func stopOne(ctx context.Context, svc Service, fallback time.Duration, logger *slog.Logger) error {
 	name := serviceName(svc)
 	timeout := fallback
-	if st, ok := svc.(StopTimouter); ok {
+	if st, ok := svc.(StopTimeouter); ok {
 		if d := st.StopTimeout(); d > 0 {
 			timeout = d
 		}

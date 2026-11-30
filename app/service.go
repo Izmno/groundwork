@@ -24,12 +24,17 @@ type Service interface {
 	Stop(ctx context.Context) error
 }
 
-// StopTimouter is implemented by a service that needs its own stop deadline.
+// StopTimeouter is implemented by a service that needs its own stop deadline.
 // A positive duration replaces the app-wide stop timeout for that service
 // only. Other services keep the full app-wide budget.
-type StopTimouter interface {
+type StopTimeouter interface {
 	StopTimeout() time.Duration
 }
+
+// StopTimouter is an alias for StopTimeouter.
+//
+// Deprecated: Use StopTimeouter instead.
+type StopTimouter = StopTimeouter
 
 // PanicError is returned when a service, hook, or background goroutine panics.
 // Stack is the goroutine stack captured at the panic.

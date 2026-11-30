@@ -43,7 +43,7 @@ func WithStartTimeout(d time.Duration) Option {
 }
 
 // WithStopTimeout is the stop deadline used by services that do not implement
-// StopTimouter, and by each stop hook. Each of them receives the full
+// StopTimeouter, and by each stop hook. Each of them receives the full
 // duration rather than a share of one clock. Zero or negative waits until the
 // service returns. The default is 15 seconds.
 func WithStopTimeout(d time.Duration) Option {
