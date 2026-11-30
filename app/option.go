@@ -31,8 +31,21 @@ func WithLogger(logger *slog.Logger) Option {
 }
 
 // WithStartTimeout bounds each BeforeStart hook, AfterStart hook, and
-// Service.Start call with its own deadline of d. Zero or negative means the
-// caller's context is the only deadline. The default is no extra timeout.
+// Service.Start call with its own deadline of d. Zero or negative adds no
+// deadline. The default is no extra timeout.
+//
+// The deadline covers becoming ready. It does not cover work that continues
+// after a successful Start. The context passed to Start is canceled when the
+// deadline passes or when Start returns, whichever comes first. RunFunc keeps
+// its worker off that context. A service that stores the context for later
+// work must derive its own; see Service.
+//
+// If Start does not return in time, startup fails and Run returns. The call
+// is left running. A later nil return is followed by Stop, using the same
+// deadline a normal shutdown would. A later error is not. Either result is
+// logged. An error from that late Stop is logged and does not change the
+// error Run returned. A Start that never observes the context and never
+// returns cannot be stopped.
 func WithStartTimeout(d time.Duration) Option {
 	return func(a *App) {
 		if d < 0 {

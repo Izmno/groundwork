@@ -81,6 +81,8 @@ Tests pass `conf.FromMap` so they do not touch the process environment and can r
 
 A `Service` starts and, later, stops. `Start` returns when the service is ready; its work continues on its own goroutines. `Stop` returns when it has drained. `RunFunc` adapts a function that blocks until its context is canceled. `FromCloser` adapts an `io.Closer`.
 
+`WithStartTimeout` limits how long each `Start` and startup hook may take. The context passed to `Start` ends with that deadline, so a goroutine that should keep running derives its own with `context.WithoutCancel`. `RunFunc` already does. A `Start` that misses the deadline and later returns nil is stopped.
+
 Services start in registration order and stop in reverse. A start error stops the sequence and stops what already started. A stop error does not skip the rest. Each service gets its own stop deadline (15s by default, or `StopTimeout()` on the service), so one slow `Stop` cannot use up the others.
 
 `Run` returns when the context is canceled, `SIGINT`/`SIGTERM` arrives, or a service fails. Failure includes a runner's error, a recovered panic, and `app.Fail` / `app.Go`. A second signal exits the process. `WithDrainDelay` moves the state to `draining` before anything is stopped, which is the hook a readiness probe would use. `State()` reports the phase. The context passed to `Stop` keeps the caller's values and is not already canceled.

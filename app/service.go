@@ -28,10 +28,18 @@ import (
 // deadline. With no start timeout, the context passed to Start stays active
 // until the app begins stopping. RunFunc does this for its function.
 //
+// A Start still running when its deadline passes has missed startup. It
+// should return when its context is canceled. If it returns nil later
+// anyway, Stop is called and releases what it opened. If it returns an
+// error, or never returns, Stop is not called. That late Stop runs on its
+// own and does not change the error Run already returned; an error from it
+// is logged. Calling Run again before that Start returns can overlap it.
+//
 // Stop must return after the service has released its resources. It is only
-// called if Start returned nil. The context passed to Stop carries the
-// caller's values and a deadline that belongs to this service alone. It is
-// not the context passed to Start.
+// called if Start returned nil, including a nil that arrives after the start
+// deadline. The context passed to Stop carries the caller's values and a
+// deadline that belongs to this service alone. It is not the context passed
+// to Start.
 type Service interface {
 	Start(ctx context.Context) error
 	Stop(ctx context.Context) error

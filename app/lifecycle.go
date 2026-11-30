@@ -36,7 +36,7 @@ func hookContext(ctx context.Context, timeout time.Duration) (context.Context, c
 	return context.WithTimeout(ctx, timeout)
 }
 
-func startOne(ctx context.Context, svc Service, timeout time.Duration, logger *slog.Logger) error {
+func startOne(ctx context.Context, svc Service, timeout, stopTimeout time.Duration, logger *slog.Logger) error {
 	name := serviceName(svc)
 	if timeout <= 0 {
 		return wrapStart(name, logger, catch(name, func() error { return svc.Start(ctx) }))
@@ -50,16 +50,47 @@ func startOne(ctx context.Context, svc Service, timeout time.Duration, logger *s
 	go func() {
 		errc <- catch(name, func() error { return svc.Start(sctx) })
 	}()
-	select {
-	case err := <-errc:
+	ready, err := takeStart(sctx, errc)
+	if ready {
 		return wrapStart(name, logger, err)
-	case <-sctx.Done():
+	}
+	// Start is still in flight. Run returns the timeout now; if that call
+	// later succeeds, Stop is the only thing that will release what it opened.
+	go stopIfLateStartSucceeds(ctx, svc, stopTimeout, logger, errc)
+	return fmt.Errorf("start %s: %w", name, err)
+}
+
+// takeStart reports Start's result when it is ready before ctx ends.
+// ready is false when the deadline won and the result is still outstanding;
+// err is then ctx.Err().
+func takeStart(ctx context.Context, errc <-chan error) (ready bool, err error) {
+	select {
+	case err = <-errc:
+		return true, err
+	case <-ctx.Done():
 		select {
-		case err := <-errc:
-			return wrapStart(name, logger, err)
+		case err = <-errc:
+			return true, err
 		default:
-			return fmt.Errorf("start %s: %w", name, sctx.Err())
+			return false, ctx.Err()
 		}
+	}
+}
+
+// stopIfLateStartSucceeds waits out a Start that missed its deadline.
+// A nil error means the service is running, so Stop releases what it opened.
+// Any other error means Start failed on its own and Stop must not run.
+func stopIfLateStartSucceeds(ctx context.Context, svc Service, stopTimeout time.Duration, logger *slog.Logger, errc <-chan error) {
+	name := serviceName(svc)
+	err := <-errc
+	if err != nil {
+		logPanic(logger, err)
+		logger.Warn("start finished after timeout", "service", name, "err", err)
+		return
+	}
+	logger.Error("start succeeded after timeout; stopping", "service", name)
+	if stopErr := stopOne(ctx, svc, stopTimeout, logger); stopErr != nil {
+		logger.Error("stop after timed-out start failed", "service", name, "err", stopErr)
 	}
 }
 

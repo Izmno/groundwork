@@ -250,7 +250,7 @@ func (a *App) startAll(ctx context.Context, cfg snapshot, failCh <-chan error) (
 	for _, svc := range cfg.services {
 		name := serviceName(svc)
 		cfg.logger.Info("starting", "service", name)
-		if err := startOne(ctx, svc, cfg.startTimeout, cfg.logger); err != nil {
+		if err := startOne(ctx, svc, cfg.startTimeout, cfg.stopTimeout, cfg.logger); err != nil {
 			cfg.logger.Error("start failed", "service", name, "err", err)
 			return started, err
 		}
