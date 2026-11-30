@@ -76,9 +76,13 @@
 //
 // # Checking the result
 //
-// Every nested value whose type has Validate() error is checked. Pointer
-// receivers work. Load collects parse errors, missing required variables, and
-// validation errors in one pass and returns a single [*Error].
+// Every nested value whose type declares Validate() error is checked. Pointer
+// receivers work. A nil pointer is skipped. Embedding promotes Validate to the
+// outer type; that promoted method runs once, on the type that declares it.
+// When the outer type declares its own Validate, both run. The outer method
+// shadows the embedded one for a call on the outer value, and the embedded
+// value is still checked. Load collects parse errors, missing required
+// variables, and validation errors in one pass and returns a single [*Error].
 //
 // Describe lists the schema. Explain prints the current values and where each
 // one came from (env, file, default, code, or unset). Both use the same names

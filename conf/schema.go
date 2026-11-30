@@ -3,6 +3,7 @@ package conf
 import (
 	"fmt"
 	"reflect"
+	"runtime"
 	"strings"
 
 	"github.com/Izmno/groundwork/internal/camel"
@@ -10,8 +11,13 @@ import (
 )
 
 // Validator is implemented by nested values that can check themselves after
-// decoding. Load calls Validate on every value in the tree whose type has the
-// method, including pointer receivers. A nil pointer is skipped.
+// decoding. Load calls Validate on every value in the tree whose type declares
+// the method, including pointer receivers. A nil pointer is skipped.
+//
+// Embedding promotes Validate to the outer type. That promoted method runs
+// once, on the type that declared it. An outer type that declares its own
+// Validate still runs. Shadowing follows Go's method rules: the outer call
+// dispatches to the outer method, and the embedded value is checked as well.
 //
 // Validate may return an *Error to contribute several problems, each with its
 // own variable name. Any other error becomes one problem on the value's path.
@@ -71,55 +77,55 @@ func (b *builder) build(t reflect.Type) {
 	if b.opt.prefix != "" {
 		segs = []string{b.opt.prefix}
 	}
-	b.walk(t, nil, nil, segs)
-	if walk.Implements(t, validatorType) {
-		b.schema.groups = append(b.schema.groups, group{
-			path: typeLabel(t),
-			env:  b.opt.prefix,
-			root: true,
-		})
-	}
+	// covered is true when an embedded field already runs the method that
+	// embedding would promote onto the root.
+	covered := b.walk(t, nil, nil, segs)
+	b.noteRootValidator(t, covered)
 }
 
-func (b *builder) walk(t reflect.Type, index []int, names, segs []string) {
+func (b *builder) walk(t reflect.Type, index []int, names, segs []string) bool {
 	if t.Kind() == reflect.Pointer {
 		t = t.Elem()
 	}
 	if t.Kind() != reflect.Struct {
-		return
+		return false
 	}
+	covered := false
 	for i := 0; i < t.NumField(); i++ {
 		sf := t.Field(i)
-		b.visit(sf, appendInt(index, i), names, segs)
+		if b.visit(sf, appendInt(index, i), names, segs) {
+			covered = true
+		}
 	}
+	return covered
 }
 
-func (b *builder) visit(sf reflect.StructField, index []int, names, segs []string) {
+func (b *builder) visit(sf reflect.StructField, index []int, names, segs []string) bool {
 	if sf.Name == "_" {
-		return
+		return false
 	}
 	descend := b.descend(sf.Type)
 	// Unexported fields are invisible, except an embedded struct whose
 	// exported fields are promoted to the outer value.
 	if sf.PkgPath != "" && (!sf.Anonymous || !descend) {
-		return
+		return false
 	}
 
 	pathGuess := joinPath(names, sf.Name)
 	et, err := parseEnvTag(sf.Tag)
 	if err != nil {
 		b.add(Problem{Op: OpTag, Path: pathGuess, Msg: err.Error(), Err: err})
-		return
+		return false
 	}
 	if et.skip {
-		return
+		return false
 	}
 
 	inline := et.inline || (et.wasAbsent && sf.Anonymous && descend)
 	if inline {
 		if !descend {
 			b.add(Problem{Op: OpTag, Path: pathGuess, Msg: "env inline requires a nested struct"})
-			return
+			return false
 		}
 		nextNames := names
 		if !sf.Anonymous {
@@ -128,9 +134,8 @@ func (b *builder) visit(sf reflect.StructField, index []int, names, segs []strin
 		if err := b.rejectValueTags(sf, strings.Join(nextNames, ".")); err != nil {
 			b.add(Problem{Op: OpTag, Path: pathGuess, Msg: err.Error(), Err: err})
 		}
-		b.walk(sf.Type, index, nextNames, segs)
-		b.noteValidator(sf.Type, index, fallbackPath(nextNames, sf.Name), strings.Join(segs, "_"))
-		return
+		covered := b.walk(sf.Type, index, nextNames, segs)
+		return b.noteFieldValidator(sf, index, fallbackPath(nextNames, sf.Name), strings.Join(segs, "_"), true, covered)
 	}
 
 	var nextSegs []string
@@ -145,7 +150,7 @@ func (b *builder) visit(sf reflect.StructField, index []int, names, segs []strin
 		}
 		if seg == "" {
 			b.add(Problem{Op: OpTag, Path: pathGuess, Msg: "env segment is empty"})
-			return
+			return false
 		}
 		nextSegs = appendStr(segs, seg)
 		envName = strings.Join(nextSegs, "_")
@@ -163,19 +168,18 @@ func (b *builder) visit(sf reflect.StructField, index []int, names, segs []strin
 		if err := b.rejectValueTags(sf, path); err != nil {
 			b.add(Problem{Op: OpTag, Env: envName, Path: path, Msg: err.Error(), Err: err})
 		}
-		b.walk(sf.Type, index, nextNames, nextSegs)
-		b.noteValidator(sf.Type, index, path, envName)
-		return
+		covered := b.walk(sf.Type, index, nextNames, nextSegs)
+		return b.noteFieldValidator(sf, index, path, envName, true, covered)
 	}
 
-	b.addLeaf(sf, index, path, envName)
+	return b.addLeaf(sf, index, path, envName)
 }
 
-func (b *builder) addLeaf(sf reflect.StructField, index []int, path, envName string) {
+func (b *builder) addLeaf(sf reflect.StructField, index []int, path, envName string) bool {
 	flags, err := parseConfTag(sf.Tag)
 	if err != nil {
 		b.add(Problem{Op: OpTag, Env: envName, Path: path, Msg: err.Error(), Err: err})
-		return
+		return false
 	}
 	def, hasDef := sf.Tag.Lookup("default")
 	sep, hasSep := sf.Tag.Lookup("sep")
@@ -193,7 +197,7 @@ func (b *builder) addLeaf(sf reflect.StructField, index []int, path, envName str
 		}
 		if hasKV {
 			b.add(Problem{Op: OpTag, Env: envName, Path: path, Msg: "kv is only valid on a map"})
-			return
+			return false
 		}
 	case reflect.Map:
 		if !hasSep {
@@ -205,12 +209,12 @@ func (b *builder) addLeaf(sf reflect.StructField, index []int, path, envName str
 	default:
 		if hasSep || hasKV {
 			b.add(Problem{Op: OpTag, Env: envName, Path: path, Msg: "sep and kv are only valid on a slice or a map"})
-			return
+			return false
 		}
 	}
 	if (hasSep && sep == "") || (hasKV && kv == "") {
 		b.add(Problem{Op: OpTag, Env: envName, Path: path, Msg: "sep and kv must not be empty"})
-		return
+		return false
 	}
 
 	f := &leaf{
@@ -239,7 +243,9 @@ func (b *builder) addLeaf(sf reflect.StructField, index []int, path, envName str
 		b.schema.byEnv[envName] = f
 	}
 	b.schema.leaves = append(b.schema.leaves, f)
-	b.noteValidator(sf.Type, index, path, envName)
+	// A leaf is not walked, so a method it only has through embedding is the
+	// one call for that value.
+	return b.noteFieldValidator(sf, index, path, envName, false, false)
 }
 
 func (b *builder) rejectValueTags(sf reflect.StructField, path string) error {
@@ -269,23 +275,109 @@ func fallbackPath(names []string, field string) string {
 	return strings.Join(names, ".")
 }
 
-func (b *builder) noteValidator(t reflect.Type, index []int, path, envName string) {
+// noteRootValidator records the root when its Validate is not already run by
+// an embedded field. A promoted method is that field's method.
+func (b *builder) noteRootValidator(t reflect.Type, covered bool) {
 	if !walk.Implements(t, validatorType) {
 		return
 	}
-	// Leaves that implement Validator are recorded by addLeaf. Calling this
-	// again for the same index would validate twice. Groups are structs we
-	// descended into, so their index is not a leaf.
-	for _, g := range b.schema.groups {
-		if !g.root && sameIndex(g.index, index) {
-			return
-		}
+	if declaresValidator(t) || !covered {
+		b.addGroup(typeLabel(t), b.opt.prefix, nil, true)
 	}
-	b.schema.groups = append(b.schema.groups, group{
+}
+
+// noteFieldValidator records sf when Validate should run on this value.
+// The bool reports whether an embedded field already runs the method that
+// embedding would promote onto the parent. Named fields do not promote, so
+// they report false even when they are recorded.
+//
+// descended is false for a leaf. coveredByChild is true when a field inside
+// sf already runs the method sf would only have through promotion.
+// An unexported field is not callable from another package, so its method is
+// left for the nearest exported parent that promotes it.
+func (b *builder) noteFieldValidator(sf reflect.StructField, index []int, path, envName string, descended, coveredByChild bool) bool {
+	if !walk.Implements(sf.Type, validatorType) {
+		return false
+	}
+	own := declaresValidator(sf.Type)
+	callable := sf.PkgPath == ""
+	// A declared method runs on this field when conf can call it. A promoted
+	// method runs here only when no child already runs it, and only on a leaf
+	// or on the nearest exported value that can host the call.
+	record := false
+	if own {
+		record = callable
+	} else if callable && (!descended || !coveredByChild) {
+		record = true
+	}
+	if record {
+		b.addGroup(path, envName, index, false)
+	}
+	if !sf.Anonymous {
+		return false
+	}
+	if own {
+		return record
+	}
+	return coveredByChild || record
+}
+
+func (b *builder) addGroup(path, envName string, index []int, root bool) {
+	g := group{
 		path:  path,
 		env:   envName,
 		index: append([]int(nil), index...),
-	})
+		root:  root,
+	}
+	for _, prev := range b.schema.groups {
+		if !prev.root && !g.root && sameIndex(prev.index, g.index) {
+			return
+		}
+	}
+	b.schema.groups = append(b.schema.groups, g)
+}
+
+// generatedMethodFile is the file name the Go compiler gives a method wrapper.
+// Promotion wrappers and the pointer-receiver adapter for a value method use
+// it. A method declared on the type keeps the user's source file.
+const generatedMethodFile = "<autogenerated>"
+
+// declaresValidator reports whether t itself declares Validate.
+// A method that is only promoted from an embedded field does not count.
+func declaresValidator(t reflect.Type) bool {
+	if t == nil || !walk.Implements(t, validatorType) {
+		return false
+	}
+	base := t
+	for base.Kind() == reflect.Pointer {
+		base = base.Elem()
+	}
+	// Interfaces and non-structs have no embedded fields to promote from.
+	if base.Kind() != reflect.Struct {
+		return true
+	}
+	return methodDeclared(base, "Validate") || methodDeclared(reflect.PointerTo(base), "Validate")
+}
+
+// methodDeclared reports whether t's method set contains name as a method
+// written on t. reflect includes promoted methods and does not name the
+// declaring type, so wrappers are recognized by the compiler's file name.
+// When the position cannot be read, the method is treated as declared so a
+// validator is not dropped.
+func methodDeclared(t reflect.Type, name string) bool {
+	m, ok := t.MethodByName(name)
+	if !ok || !m.Func.IsValid() || m.Func.Kind() != reflect.Func || m.Func.IsNil() {
+		return false
+	}
+	fn := runtime.FuncForPC(m.Func.Pointer())
+	if fn == nil {
+		return true
+	}
+	file, _ := fn.FileLine(fn.Entry())
+	if file == "" {
+		return true
+	}
+	return file != generatedMethodFile
 }
 
 func (b *builder) add(p Problem) { b.problems = append(b.problems, p) }
