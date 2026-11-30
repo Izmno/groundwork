@@ -123,7 +123,7 @@ func TestSignalDuringStartupStopsStartedServices(t *testing.T) {
 	t.Parallel()
 	b := &book{}
 	logs := &memLog{}
-	a := New(WithLogger(slog.New(logs)), WithStartTimeout(8*time.Second))
+	a := New(WithLogger(slog.New(logs)))
 	hooks := newSigHook(a)
 	a.Add(&gate{name: "admin", book: b})
 	a.Add(&gate{name: "http", book: b})
@@ -172,6 +172,40 @@ func TestSignalDuringStartupStopsStartedServices(t *testing.T) {
 	case code := <-hooks.exited:
 		t.Fatalf("startup signal forced exit %d", code)
 	default:
+	}
+}
+
+func TestSignalDuringStartupDoesNotWaitForStartTimeout(t *testing.T) {
+	t.Parallel()
+	b := &book{}
+	a := New(WithLogger(quiet()), WithStartTimeout(8*time.Second))
+	hooks := newSigHook(a)
+	a.Add(&gate{name: "admin", book: b})
+	db := &blockStart{name: "db", book: b, entered: make(chan struct{})}
+	a.Add(db)
+
+	errc := make(chan error, 1)
+	started := time.Now()
+	go func() { errc <- a.Run(context.Background()) }()
+	select {
+	case <-db.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("db start did not begin")
+	}
+	hooks.wait(t) <- syscall.SIGTERM
+	select {
+	case err := <-errc:
+		if !errors.Is(err, ErrStartupAborted) {
+			t.Fatalf("err = %v", err)
+		}
+		if time.Since(started) > 2*time.Second {
+			t.Fatalf("abort waited for the start timeout: %s", time.Since(started))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("startup was not aborted")
+	}
+	if !slices.Contains(b.list(), "stop admin") {
+		t.Fatalf("events %#v", b.list())
 	}
 }
 
