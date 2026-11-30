@@ -16,9 +16,22 @@ import (
 // the service is running and Stop will be called later. Returning an error
 // means it is not running; Stop is not called for that service.
 //
+// The context passed to Start carries the values from the context given to
+// Run, including the ones Fail and Logger read. With a start timeout, that
+// context also has the start deadline and is canceled when Start returns, so
+// the deadline applies to becoming ready and not to work that continues
+// afterwards. Derive a context the service owns:
+//
+//	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+//
+// Cancel it from Stop. context.WithoutCancel keeps the values and drops the
+// deadline. With no start timeout, the context passed to Start stays active
+// until the app begins stopping. RunFunc does this for its function.
+//
 // Stop must return after the service has released its resources. It is only
-// called if Start returned nil. The context carries the caller's values and
-// a deadline that belongs to this service alone.
+// called if Start returned nil. The context passed to Stop carries the
+// caller's values and a deadline that belongs to this service alone. It is
+// not the context passed to Start.
 type Service interface {
 	Start(ctx context.Context) error
 	Stop(ctx context.Context) error
@@ -52,10 +65,13 @@ func (e *PanicError) Error() string {
 
 // RunFunc adapts a blocking function to a Service.
 // Start launches fn and returns. Stop cancels the context passed to fn and
-// waits for it to return. A nil return, or context.Canceled after Stop,
-// does not shut the app down. Any other error does, and Run returns it.
-// A function that returns nil while the app is still running is logged and
-// otherwise ignored; the rest of the app keeps running.
+// waits for it to return. That context carries the values from the context
+// given to Run, including the ones Fail and Logger read, and is canceled
+// only by Stop. A start timeout does not end it. A nil return, or
+// context.Canceled after Stop, does not shut the app down. Any other error
+// does, and Run returns it. A function that returns nil while the app is
+// still running is logged and otherwise ignored; the rest of the app keeps
+// running.
 func RunFunc(name string, fn func(context.Context) error) Service {
 	if name == "" {
 		name = "runner"
@@ -85,7 +101,11 @@ func (r *runner) Start(ctx context.Context) error {
 	if r.fn == nil {
 		return errors.New("nil function")
 	}
-	runCtx, cancel := context.WithCancel(ctx)
+	// The context Start receives is canceled when Start returns if a start
+	// timeout is set, and its deadline is that timeout. The worker has to
+	// outlive both. WithoutCancel keeps Fail and Logger reachable; Stop
+	// cancels runCtx.
+	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	r.cancel = cancel
 	r.done = make(chan struct{})
 	go func() {
@@ -93,14 +113,14 @@ func (r *runner) Start(ctx context.Context) error {
 		err := catch(r.name, func() error { return r.fn(runCtx) })
 		if err == nil {
 			if runCtx.Err() == nil {
-				Logger(ctx).Warn("service returned before shutdown", "service", r.name)
+				Logger(runCtx).Warn("service returned before shutdown", "service", r.name)
 			}
 			return
 		}
 		if errors.Is(err, context.Canceled) && runCtx.Err() != nil {
 			return
 		}
-		Fail(ctx, err)
+		Fail(runCtx, err)
 	}()
 	return nil
 }

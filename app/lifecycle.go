@@ -41,6 +41,9 @@ func startOne(ctx context.Context, svc Service, timeout time.Duration, logger *s
 	if timeout <= 0 {
 		return wrapStart(name, logger, catch(name, func() error { return svc.Start(ctx) }))
 	}
+	// Canceled when Start returns, which releases the timer. The deadline
+	// bounds Start. Work that continues afterwards must not use this context;
+	// RunFunc detaches from it. See Service.
 	sctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	errc := make(chan error, 1)
