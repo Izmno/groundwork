@@ -11,6 +11,10 @@
 // to Fail from a goroutine started with the context Run passed to Start.
 // A second signal forces the process to exit.
 //
+// A start timeout, when set, bounds each Start and each startup hook. It does
+// not cancel a RunFunc worker. A Start that returns nil after that deadline
+// is stopped.
+//
 // Packages that integrate a component should return an Option. The option
 // adds services and hooks, so a main function can enable them in one line:
 //
