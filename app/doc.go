@@ -7,9 +7,11 @@
 // and everything that already started is stopped.
 //
 // Run blocks until the context is canceled, a signal arrives, or a service
-// fails. The failure may be a Runner returning an error, a panic, or a call
-// to Fail from a goroutine started with the context Run passed to Start.
-// A second signal forces the process to exit.
+// fails. A signal or a canceled context during startup cancels the blocked
+// call and stops services that already started. The failure may be a Runner
+// returning an error, a panic, or a call to Fail from a goroutine started
+// with the context Run passed to Start. A second signal forces the process
+// to exit.
 //
 // A start timeout, when set, bounds each Start and each startup hook. It does
 // not cancel a RunFunc worker. A Start that returns nil after that deadline
