@@ -160,7 +160,21 @@ func Markdown[T any](opts ...Option) (string, error) {
 }
 
 // DotEnv renders Describe as the body of a .env.example file.
-// Secret defaults are omitted so the sample does not contain them.
+//
+// Each field is a comment block followed by one assignment. The block is the
+// desc tag, one line at a time, then a "# type: T" line. The words "required"
+// and "secret" are added to that line when those flags are set.
+//
+// A default that is not secret is written as NAME=value and left active, so a
+// dotenv loader sets it. An explicit empty default is still written as NAME=.
+// Required variables with no such value are written as NAME= and left active,
+// which shows what still has to be filled in. Optional variables with nothing
+// to write are written as "# NAME=". Loaders skip a full-line comment, so the
+// variable stays unset and conf keeps the zero value. Secret defaults are
+// omitted. An optional secret is commented out as well, so the sample does
+// not contain the secret and the default still applies while the variable is
+// unset. An active empty assignment would count as set and fail to parse for
+// types such as time.Duration and slog.Level.
 func DotEnv[T any](opts ...Option) (string, error) {
 	fields, err := Describe[T](opts...)
 	if err != nil {
@@ -171,26 +185,37 @@ func DotEnv[T any](opts ...Option) (string, error) {
 		if i > 0 {
 			b.WriteByte('\n')
 		}
-		if f.Description != "" {
-			for _, line := range strings.Split(f.Description, "\n") {
-				fmt.Fprintf(&b, "# %s\n", line)
-			}
-		}
-		fmt.Fprintf(&b, "# type: %s", f.Type)
-		if f.Required {
-			b.WriteString(" required")
-		}
-		if f.Secret {
-			b.WriteString(" secret")
-		}
-		b.WriteByte('\n')
-		val := ""
-		if f.HasDefault && !f.Secret {
-			val = f.Default
-		}
-		fmt.Fprintf(&b, "%s=%s\n", f.Env, val)
+		writeDotEnvField(&b, f)
 	}
 	return b.String(), nil
+}
+
+func writeDotEnvField(b *strings.Builder, f Field) {
+	if f.Description != "" {
+		for _, line := range strings.Split(f.Description, "\n") {
+			fmt.Fprintf(b, "# %s\n", line)
+		}
+	}
+	fmt.Fprintf(b, "# type: %s", f.Type)
+	if f.Required {
+		b.WriteString(" required")
+	}
+	if f.Secret {
+		b.WriteString(" secret")
+	}
+	b.WriteByte('\n')
+	// Publish a default only when it is not a secret. Anything else with an
+	// empty assignment is commented out unless the variable is required.
+	showDefault := f.HasDefault && !f.Secret
+	val := ""
+	if showDefault {
+		val = f.Default
+	}
+	if !showDefault && !f.Required {
+		fmt.Fprintf(b, "# %s=\n", f.Env)
+		return
+	}
+	fmt.Fprintf(b, "%s=%s\n", f.Env, val)
 }
 
 func schemaFor(t reflect.Type, opts []Option) (*settings, *schema, error) {
