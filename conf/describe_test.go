@@ -64,8 +64,12 @@ func TestExplainSources(t *testing.T) {
 func TestMarkdownAndDotEnv(t *testing.T) {
 	t.Parallel()
 	type config struct {
-		Port  int    `default:"8080" desc:"HTTP port" conf:"required"`
-		Token string `conf:"secret" default:"hide-me" desc:"API token"`
+		Port  int           `default:"8080" desc:"HTTP port" conf:"required"`
+		Wait  time.Duration `desc:"Optional wait"`
+		Name  string        `conf:"required"`
+		Blank string        `default:""`
+		Token string        `conf:"secret" default:"hide-me" desc:"API token"`
+		Key   string        `conf:"required,secret" default:"nope" desc:"Required key"`
 	}
 	md, err := conf.Markdown[config](conf.Prefix("APP"))
 	if err != nil {
@@ -74,7 +78,7 @@ func TestMarkdownAndDotEnv(t *testing.T) {
 	if !strings.Contains(md, "`APP_PORT`") || !strings.Contains(md, "HTTP port") || !strings.Contains(md, "`8080`") {
 		t.Fatal(md)
 	}
-	if strings.Contains(md, "hide-me") || !strings.Contains(md, conf.SecretMask) {
+	if strings.Contains(md, "hide-me") || strings.Contains(md, "nope") || !strings.Contains(md, conf.SecretMask) {
 		t.Fatalf("markdown leaked a secret:\n%s", md)
 	}
 	env, err := conf.DotEnv[config](conf.Prefix("APP"))
@@ -86,9 +90,23 @@ func TestMarkdownAndDotEnv(t *testing.T) {
 		"# type: int required",
 		"APP_PORT=8080",
 		"",
+		"# Optional wait",
+		"# type: time.Duration",
+		"# APP_WAIT=",
+		"",
+		"# type: string required",
+		"APP_NAME=",
+		"",
+		"# type: string",
+		"APP_BLANK=",
+		"",
 		"# API token",
 		"# type: string secret",
-		"APP_TOKEN=",
+		"# APP_TOKEN=",
+		"",
+		"# Required key",
+		"# type: string required secret",
+		"APP_KEY=",
 		"",
 	}, "\n")
 	if env != want {
@@ -96,10 +114,10 @@ func TestMarkdownAndDotEnv(t *testing.T) {
 	}
 }
 
-// TestDotEnvOptionalNonStringLoads is a regression for a copied .env.example
-// that fills in only the required values. Optional non-string variables used
-// to be written as NAME=, which a dotenv loader treats as set to empty, and
-// conf then rejects for types such as slog.Level and time.Duration.
+// TestDotEnvOptionalNonStringLoads renders a sample that includes optional
+// slog.Level and time.Duration fields, parses it the way a dotenv loader
+// would, and loads that map with FromMap. Those fields used to be written as
+// NAME=, which is present but empty, and conf rejected the empty text.
 func TestDotEnvOptionalNonStringLoads(t *testing.T) {
 	t.Parallel()
 	type config struct {
