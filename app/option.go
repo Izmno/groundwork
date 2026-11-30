@@ -72,6 +72,8 @@ func WithStopTimeout(d time.Duration) Option {
 // stopped. State() is StateDraining during the wait, so a readiness probe can
 // fail while the process is still serving. The default is no delay. The delay
 // is skipped when startup fails before the app reaches StateRunning.
+// Canceling the Run context, or a signal, during the wait ends it early.
+// The cancel or signal that started the shutdown does not.
 func WithDrainDelay(d time.Duration) Option {
 	return func(a *App) {
 		if d < 0 {

@@ -122,6 +122,10 @@ func (a *App) setState(s State) { a.state.Store(int32(s)) }
 // when ctx is; each service has its own deadline. A second signal exits the
 // process with status 1.
 //
+// WithDrainDelay pauses in StateDraining before services stop. Canceling ctx,
+// or a signal, during that pause ends it and stopping continues. The cancel
+// or signal that started the shutdown does not shorten the pause.
+//
 // A clean shutdown returns nil. A service failure is returned as-is when
 // every Stop call succeeds, so errors.Is can see it. Stop errors are joined
 // onto that failure, and so is ErrStartupAborted.
@@ -261,7 +265,7 @@ func (a *App) run(ctx context.Context) error {
 			cause = err
 		}
 	}
-	stopErr := a.stopAll(ctx, svcCancel, started, cfg, reachedRunning)
+	stopErr := a.stopAll(ctx, svcCancel, started, cfg, reachedRunning, w)
 	a.setState(StateStopped)
 	return joinErr(cause, stopErr)
 }
@@ -313,20 +317,30 @@ func (a *App) startAll(ctx context.Context, cfg snapshot, failCh <-chan error, w
 	return started, nil
 }
 
-func (a *App) stopAll(ctx context.Context, cancelServices context.CancelFunc, started []Service, cfg snapshot, reachedRunning bool) error {
+func (a *App) stopAll(ctx context.Context, cancelServices context.CancelFunc, started []Service, cfg snapshot, reachedRunning bool, w *shutdownWatch) error {
+	a.setState(StateDraining)
 	if reachedRunning && cfg.drainDelay > 0 {
-		a.setState(StateDraining)
 		cfg.logger.Info("draining", "delay", cfg.drainDelay.String())
-		timer := time.NewTimer(cfg.drainDelay)
-		<-timer.C
-	} else {
-		a.setState(StateDraining)
+		if sig, byCancel, early := w.waitDrain(cfg.drainDelay); early {
+			logDrainInterrupt(cfg.logger, sig, byCancel)
+		}
 	}
 	// Services keep running through the drain. Cancel their start context
 	// only once Stop is about to run.
 	cancelServices()
 	a.setState(StateStopping)
 	return a.stopStarted(ctx, context.WithoutCancel(ctx), started, cfg)
+}
+
+func logDrainInterrupt(logger *slog.Logger, sig os.Signal, byCancel bool) {
+	switch {
+	case sig != nil:
+		logger.Info("drain interrupted", "signal", sig.String())
+	case byCancel:
+		logger.Info("drain interrupted", "reason", "context canceled")
+	default:
+		logger.Info("drain interrupted")
+	}
 }
 
 func (a *App) stopStarted(ctx, base context.Context, started []Service, cfg snapshot) error {

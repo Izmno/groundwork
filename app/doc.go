@@ -11,7 +11,8 @@
 // call and stops services that already started. The failure may be a Runner
 // returning an error, a panic, or a call to Fail from a goroutine started
 // with the context Run passed to Start. A second signal forces the process
-// to exit.
+// to exit. A drain delay ends early when the context is canceled or a
+// signal arrives while it is running.
 //
 // A start timeout, when set, bounds each Start and each startup hook. It does
 // not cancel a RunFunc worker. A Start that returns nil after that deadline

@@ -192,26 +192,32 @@ func waitForShutdown(failCh <-chan error, w *shutdownWatch, logger *slog.Logger)
 
 // shutdownWatch is the single reader of the Run context and the first OS
 // signal for one Run. It is installed before startup so a signal cannot fall
-// through to the process default while Start is still blocked.
+// through to the process default while Start is still blocked. After the
+// first request it keeps watching the other source so a later cancel or
+// signal can cut a drain delay short.
 type shutdownWatch struct {
 	ctx     context.Context
 	signals <-chan os.Signal
 
-	notify chan struct{} // closed on the first cancel or signal
-	done   chan struct{} // closed when Run returns
+	notify   chan struct{} // closed on the first cancel or signal
+	escalate chan struct{} // closed when the other source fires afterwards
+	done     chan struct{} // closed when Run returns
 
-	mu       sync.Mutex
-	got      bool
-	sig      os.Signal
-	byCancel bool
+	mu        sync.Mutex
+	got       bool
+	sig       os.Signal
+	byCancel  bool
+	escSig    os.Signal
+	escCancel bool
 }
 
 func newShutdownWatch(ctx context.Context, signals <-chan os.Signal) *shutdownWatch {
 	w := &shutdownWatch{
-		ctx:     ctx,
-		signals: signals,
-		notify:  make(chan struct{}),
-		done:    make(chan struct{}),
+		ctx:      ctx,
+		signals:  signals,
+		notify:   make(chan struct{}),
+		escalate: make(chan struct{}),
+		done:     make(chan struct{}),
 	}
 	go w.loop()
 	return w
@@ -237,10 +243,80 @@ func (w *shutdownWatch) loop() {
 	case <-w.ctx.Done():
 		w.recordCancel()
 		close(w.notify)
+		w.waitForSignal()
 	case sig := <-w.signals:
 		w.recordSignal(sig)
 		close(w.notify)
+		w.waitForCancel()
 	}
+}
+
+// waitForSignal notes a signal that arrives after the Run context already
+// requested shutdown. A nil signal channel means signals are disabled.
+func (w *shutdownWatch) waitForSignal() {
+	if w.signals == nil {
+		<-w.done
+		return
+	}
+	select {
+	case <-w.done:
+	case sig := <-w.signals:
+		w.mu.Lock()
+		w.escSig = sig
+		w.mu.Unlock()
+		close(w.escalate)
+	}
+}
+
+// waitForCancel notes cancellation of the Run context after a signal already
+// requested shutdown.
+func (w *shutdownWatch) waitForCancel() {
+	select {
+	case <-w.done:
+	case <-w.ctx.Done():
+		w.mu.Lock()
+		w.escCancel = true
+		w.mu.Unlock()
+		close(w.escalate)
+	}
+}
+
+// waitDrain waits for d, or returns early when shutdown is escalated.
+// The request that already started shutdown does not end the wait. When
+// nothing has been requested yet, which is a shutdown caused by a service
+// failure, the first cancel or signal does.
+// A true early result says which one arrived.
+func (w *shutdownWatch) waitDrain(d time.Duration) (sig os.Signal, byCancel bool, early bool) {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	already := w.fired()
+	ch := w.notify
+	if already {
+		ch = w.escalate
+	}
+	select {
+	case <-timer.C:
+		return nil, false, false
+	case <-w.done:
+		return nil, false, false
+	case <-ch:
+		if already {
+			return w.escalation()
+		}
+		if sig = w.signal(); sig != nil {
+			return sig, false, true
+		}
+		return nil, true, true
+	}
+}
+
+func (w *shutdownWatch) escalation() (os.Signal, bool, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.escCancel {
+		return nil, true, true
+	}
+	return w.escSig, false, true
 }
 
 func (w *shutdownWatch) recordCancel() {
