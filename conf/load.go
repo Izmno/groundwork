@@ -57,7 +57,7 @@ func LoadInto(dst any, opts ...Option) error {
 // ApplyDefaults writes default tags into dst without reading the environment.
 // Only fields that are still zero change, so constructors can pre-fill a value
 // and let the tag supply the rest. dst must be a non-nil pointer to a struct.
-// Required checks and Validate run during Load, not here.
+// Required and notempty checks, and Validate, run during Load, not here.
 func ApplyDefaults(dst any) error {
 	root, err := structPtr(dst)
 	if err != nil {
@@ -93,6 +93,9 @@ func structPtr(dst any) (reflect.Value, error) {
 func apply(root reflect.Value, sch *schema, s *settings, useEnv bool) []Problem {
 	dec := decoder{custom: s.decoders}
 	var ps []Problem
+	// A parse or file error means the configured text never became the field
+	// value. notempty skips those leaves so the earlier problem stands alone.
+	blocked := map[*leaf]struct{}{}
 	for _, f := range sch.leaves {
 		if f.broken || !f.hasDef {
 			continue
@@ -103,10 +106,12 @@ func apply(root reflect.Value, sch *schema, s *settings, useEnv bool) []Problem 
 		}
 		val, err := dec.decode(f.def, f.typ, f.sep, f.kv)
 		if err != nil {
+			blocked[f] = struct{}{}
 			ps = append(ps, parseProblem(f, f.def, err))
 			continue
 		}
 		if err := walk.Set(root, f.index, val); err != nil {
+			blocked[f] = struct{}{}
 			ps = append(ps, Problem{Op: OpParse, Env: f.env, Path: f.path, Msg: err.Error(), Err: err})
 		}
 	}
@@ -119,6 +124,7 @@ func apply(root reflect.Value, sch *schema, s *settings, useEnv bool) []Problem 
 		}
 		raw, ok, err := lookupLeaf(s, f)
 		if err != nil {
+			blocked[f] = struct{}{}
 			ps = append(ps, fileProblem(f, err))
 			continue
 		}
@@ -127,10 +133,12 @@ func apply(root reflect.Value, sch *schema, s *settings, useEnv bool) []Problem 
 		}
 		val, err := dec.decode(raw, f.typ, f.sep, f.kv)
 		if err != nil {
+			blocked[f] = struct{}{}
 			ps = append(ps, parseProblem(f, raw, err))
 			continue
 		}
 		if err := walk.Set(root, f.index, val); err != nil {
+			blocked[f] = struct{}{}
 			ps = append(ps, Problem{Op: OpParse, Env: f.env, Path: f.path, Msg: err.Error(), Err: err})
 		}
 	}
@@ -147,9 +155,64 @@ func apply(root reflect.Value, sch *schema, s *settings, useEnv bool) []Problem 
 			})
 		}
 	}
+	ps = append(ps, notEmptyProblems(root, sch, blocked)...)
 	ps = append(ps, validateGroups(root, sch.groups)...)
 	ps = append(ps, strictProblems(s, sch)...)
 	return ps
+}
+
+// notEmptyProblems reports fields whose resolved value is empty.
+// An unset field is empty unless a default or a value set in code filled it.
+// Nil slices and maps are empty, as are length zero. Pointers are followed.
+func notEmptyProblems(root reflect.Value, sch *schema, blocked map[*leaf]struct{}) []Problem {
+	var ps []Problem
+	for _, f := range sch.leaves {
+		if f.broken || !f.notEmpty {
+			continue
+		}
+		if _, skip := blocked[f]; skip {
+			continue
+		}
+		cur, ok := walk.Lookup(root, f.index)
+		if ok && !valueEmpty(cur) {
+			continue
+		}
+		ps = append(ps, emptyProblem(f))
+	}
+	return ps
+}
+
+func valueEmpty(v reflect.Value) bool {
+	if !v.IsValid() {
+		return true
+	}
+	for v.Kind() == reflect.Pointer {
+		if v.IsNil() {
+			return true
+		}
+		v = v.Elem()
+	}
+	switch v.Kind() {
+	case reflect.String, reflect.Slice, reflect.Map:
+		return v.Len() == 0
+	default:
+		return false
+	}
+}
+
+func emptyProblem(f *leaf) Problem {
+	p := Problem{
+		Op:   OpNotEmpty,
+		Env:  f.env,
+		Path: f.path,
+		Msg:  "value is empty",
+	}
+	if f.secret {
+		// Emptiness is the failure, so there is no text to mask. Secret still
+		// marks the problem so a caller does not print a value.
+		p.Secret = true
+	}
+	return p
 }
 
 func lookupLeaf(s *settings, f *leaf) (raw string, ok bool, err error) {

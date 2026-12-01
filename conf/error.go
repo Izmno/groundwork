@@ -16,6 +16,8 @@ const (
 	OpParse Op = "parse"
 	// OpRequired means a required variable was not present.
 	OpRequired Op = "required"
+	// OpNotEmpty means a notempty field resolved to an empty string, slice, or map.
+	OpNotEmpty Op = "notempty"
 	// OpValidate means a Validate method returned an error.
 	OpValidate Op = "validate"
 	// OpFile means a secret file could not be read.

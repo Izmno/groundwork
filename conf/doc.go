@@ -30,7 +30,7 @@
 //	env:"-"        ignore the field and its children
 //	env:",inline"  flatten a nested struct: it adds no name segment
 //	default:"..."  value used while the field is still at its zero value
-//	conf:"required,secret"
+//	conf:"required,notempty,secret"
 //	desc:"..."     text for Describe, Markdown, and DotEnv
 //	sep:","        separator for slices and for map pairs (default ",")
 //	kv:":"         separator between a map key and its value (default ":")
@@ -60,6 +60,30 @@
 // when NAME itself is unset. The file's trailing newlines are removed. When
 // both are set, the variable wins.
 //
+// notempty rejects an empty result. It is valid on a string, a slice, a map,
+// or a pointer to one of those, and rejected on every other kind, including a
+// struct. A string is empty at length zero. A slice or map is empty when it
+// has no elements, whether nil or not. A pointer is empty when it is nil or
+// the value it points at is empty. The check uses the value once defaults,
+// values set in code, and the environment have been applied. An unset field
+// with no other value is empty, so notempty can fail without required.
+// required stays a presence check: an empty string satisfies it and fails
+// notempty. A non-empty default satisfies notempty and does not satisfy
+// required. An empty default does not satisfy notempty.
+//
+// Whitespace is part of a string, so a string of spaces is not empty. A slice
+// or map whose text is only whitespace decodes as no elements. notempty does
+// not look inside elements: a slice of one empty string has an element.
+//
+// On a secret, the variable wins over NAME_FILE even when the variable is
+// empty, and the file is not read. A file that is empty after trailing
+// newlines are removed is an empty value. A NAME_FILE that is blank or names
+// a file that cannot be read is a file error, and notempty is not also
+// reported for that field. A value that cannot be parsed is a parse error,
+// and notempty is not also reported. The empty problem does not include the
+// value. Secret fields are marked secret so callers do not print one.
+// ApplyDefaults does not enforce notempty, required, or Validate.
+//
 // Supported field types are the basic kinds, time.Duration, time.Time
 // (RFC3339, fractional seconds allowed), url.URL and *url.URL, slog.Level,
 // slices, maps, pointers, encoding.TextUnmarshaler, and types registered with
@@ -82,7 +106,8 @@
 // When the outer type declares its own Validate, both run. The outer method
 // shadows the embedded one for a call on the outer value, and the embedded
 // value is still checked. Load collects parse errors, missing required
-// variables, and validation errors in one pass and returns a single [*Error].
+// variables, empty notempty values, and validation errors in one pass and
+// returns a single [*Error].
 //
 // Describe lists the schema. Explain prints the current values and where each
 // one came from (env, file, default, code, or unset). Both use the same names
