@@ -3,8 +3,12 @@
 // A Service starts in registration order and stops in exact reverse order.
 // Stop keeps going when a service fails, and each service gets its own stop
 // deadline so a slow one cannot spend the budget of the services waiting
-// behind it. Startup is simpler: the first Start error stops the sequence,
-// and everything that already started is stopped.
+// behind it. A Stop that is still running at its deadline is a timeout. Run
+// waits that long again before stopping the next service, so the reverse
+// order still holds while a slow Stop finishes. A call that is still running
+// after that extra wait is logged as abandoned and shutdown continues.
+// Startup is simpler: the first Start error stops the sequence, and
+// everything that already started is stopped.
 //
 // Run blocks until the context is canceled, a signal arrives, or a service
 // fails. A signal or a canceled context during startup cancels the blocked
