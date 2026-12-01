@@ -60,10 +60,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # A run object should show up quickly. Once it exists, wait for it
-          # to finish. CI is the push to main, not this tag.
+          # A run object should show up quickly. Once it exists, give it 30
+          # minutes to finish. CI is the push to main, not this tag.
           missing_deadline=$((SECONDS + 300))
-          done_deadline=$((SECONDS + 1800))
+          done_deadline=0
           while true; do
             gh run list \
               --repo "$GITHUB_REPOSITORY" \
@@ -103,13 +103,16 @@ jobs:
           PY
             )
             echo "CI decision: $decision"
+            if [ "$decision" != "missing" ] && [ "$done_deadline" -eq 0 ]; then
+              done_deadline=$((SECONDS + 1800))
+            fi
             case "$decision" in
               ok)
                 exit 0
                 ;;
               pending)
                 if (( SECONDS >= done_deadline )); then
-                  echo "CI did not finish within 30 minutes" >&2
+                  echo "CI did not finish within 30 minutes of appearing" >&2
                   exit 1
                 fi
                 sleep 30
