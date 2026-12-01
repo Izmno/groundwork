@@ -483,3 +483,47 @@ func TestNotEmptySecretFile(t *testing.T) {
 		wantProblem{OpNotEmpty, "TOKEN", "Token", true, "value is empty", ""},
 	)
 }
+
+func TestNotEmptyInMarkdownAndDotEnv(t *testing.T) {
+	t.Parallel()
+	type config struct {
+		URL   string   `conf:"required,notempty" desc:"Database URL"`
+		Hosts []string `conf:"notempty,secret" desc:"Broker list"`
+		Name  string   `default:"local"`
+	}
+	md, err := Markdown[config](Prefix("APP"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantMD := strings.Join([]string{
+		"| Variable | Type | Required | Not empty | Secret | Default | Description |",
+		"| --- | --- | --- | --- | --- | --- | --- |",
+		"| `APP_URL` | `string` | yes | yes |  |  | Database URL |",
+		"| `APP_HOSTS` | `[]string` |  | yes | yes |  | Broker list |",
+		"| `APP_NAME` | `string` |  |  |  | `local` |  |",
+		"",
+	}, "\n")
+	if md != wantMD {
+		t.Fatalf("markdown =\n%s\nwant\n%s", md, wantMD)
+	}
+	env, err := DotEnv[config](Prefix("APP"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantEnv := strings.Join([]string{
+		"# Database URL",
+		"# type: string required notempty",
+		"APP_URL=",
+		"",
+		"# Broker list",
+		"# type: []string notempty secret",
+		"# APP_HOSTS=",
+		"",
+		"# type: string",
+		"APP_NAME=local",
+		"",
+	}, "\n")
+	if env != wantEnv {
+		t.Fatalf("dotenv =\n%s\nwant\n%s", env, wantEnv)
+	}
+}
