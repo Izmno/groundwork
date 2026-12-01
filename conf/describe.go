@@ -30,6 +30,8 @@ type Field struct {
 	HasDefault bool
 	// Required reports whether the variable must be present.
 	Required bool
+	// NotEmpty reports whether the notempty flag is set.
+	NotEmpty bool
 	// Secret reports whether the value is masked and may be read from Env_FILE.
 	Secret bool
 	// Description is the desc tag.
@@ -244,6 +246,7 @@ func fieldsOf(sch *schema) []Field {
 			Default:     f.def,
 			HasDefault:  f.hasDef,
 			Required:    f.required,
+			NotEmpty:    f.notEmpty,
 			Secret:      f.secret,
 			Description: f.desc,
 		})

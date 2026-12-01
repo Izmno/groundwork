@@ -36,6 +36,7 @@ type leaf struct {
 	def      string
 	hasDef   bool
 	required bool
+	notEmpty bool
 	secret   bool
 	desc     string
 	sep      string
@@ -216,6 +217,15 @@ func (b *builder) addLeaf(sf reflect.StructField, index []int, path, envName str
 		b.add(Problem{Op: OpTag, Env: envName, Path: path, Msg: "sep and kv must not be empty"})
 		return false
 	}
+	if flags.notEmpty && !notEmptyType(sf.Type) {
+		b.add(Problem{
+			Op:   OpTag,
+			Env:  envName,
+			Path: path,
+			Msg:  "notempty is only valid on a string, slice, or map, or a pointer to one of those",
+		})
+		return false
+	}
 
 	f := &leaf{
 		env:      envName,
@@ -225,6 +235,7 @@ func (b *builder) addLeaf(sf reflect.StructField, index []int, path, envName str
 		def:      def,
 		hasDef:   hasDef,
 		required: flags.required,
+		notEmpty: flags.notEmpty,
 		secret:   flags.secret,
 		desc:     desc,
 		sep:      sep,
@@ -253,6 +264,9 @@ func (b *builder) rejectValueTags(sf reflect.StructField, path string) error {
 	if err != nil {
 		return err
 	}
+	if flags.notEmpty {
+		return fmt.Errorf("notempty belongs on a value, not on struct %s", path)
+	}
 	if flags.required || flags.secret {
 		return fmt.Errorf("required and secret belong on a value, not on struct %s", path)
 	}
@@ -266,6 +280,24 @@ func (b *builder) rejectValueTags(sf reflect.StructField, path string) error {
 		return fmt.Errorf("kv belongs on a map, not on struct %s", path)
 	}
 	return nil
+}
+
+// notEmptyType reports whether notempty can describe t.
+// One pointer is unwrapped. A further pointer, and every other kind, is not
+// an empty string or an empty collection.
+func notEmptyType(t reflect.Type) bool {
+	if t == nil {
+		return false
+	}
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	switch t.Kind() {
+	case reflect.String, reflect.Slice, reflect.Map:
+		return true
+	default:
+		return false
+	}
 }
 
 func fallbackPath(names []string, field string) string {
