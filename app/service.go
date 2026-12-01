@@ -64,7 +64,7 @@ type StopTimeouter interface {
 // Deprecated: Use StopTimeouter instead.
 type StopTimouter = StopTimeouter
 
-// PanicError is returned when a service, hook, or background goroutine panics.
+// PanicError describes a panic caught by [Recover].
 // Stack is the goroutine stack captured at the panic.
 type PanicError struct {
 	Service string
@@ -134,7 +134,7 @@ func (r *runner) Start(ctx context.Context) error {
 	r.done = make(chan struct{})
 	go func() {
 		defer close(r.done)
-		err := catch(r.name, func() error { return r.fn(runCtx) })
+		err := Recover(r.name, func() error { return r.fn(runCtx) })
 		if err == nil {
 			if runCtx.Err() == nil {
 				Logger(runCtx).Warn("service returned before shutdown", "service", r.name)

@@ -51,7 +51,7 @@ func Go(ctx context.Context, fn func() error) {
 		return
 	}
 	go func() {
-		err := catch("background", fn)
+		err := Recover("background", fn)
 		if err == nil || errors.Is(err, context.Canceled) {
 			return
 		}
@@ -68,10 +68,13 @@ func Logger(ctx context.Context) *slog.Logger {
 	return slog.Default()
 }
 
-func catch(service string, fn func() error) (err error) {
+// Recover runs fn and returns its error. If fn panics, Recover returns a
+// [PanicError] with name, the panic value, and a stack trace. The caller
+// decides how to handle the error, for example when processing a job.
+func Recover(name string, fn func() error) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			err = &PanicError{Service: service, Value: r, Stack: string(debug.Stack())}
+			err = &PanicError{Service: name, Value: r, Stack: string(debug.Stack())}
 		}
 	}()
 	return fn()

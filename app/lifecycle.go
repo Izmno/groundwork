@@ -16,7 +16,7 @@ func runHooks(ctx context.Context, hooks []Hook, timeout time.Duration, keepGoin
 	var errs []error
 	for _, h := range hooks {
 		hctx, cancel := hookContext(ctx, timeout)
-		err := catch("hook", func() error { return h(hctx) })
+		err := Recover("hook", func() error { return h(hctx) })
 		cancel()
 		if err == nil {
 			continue
@@ -41,7 +41,7 @@ func hookContext(ctx context.Context, timeout time.Duration) (context.Context, c
 func startOne(ctx context.Context, svc Service, timeout, stopTimeout time.Duration, logger *slog.Logger) error {
 	name := serviceName(svc)
 	if timeout <= 0 {
-		return wrapStart(name, logger, catch(name, func() error { return svc.Start(ctx) }))
+		return wrapStart(name, logger, Recover(name, func() error { return svc.Start(ctx) }))
 	}
 	// Canceled when Start returns, which releases the timer. The deadline
 	// bounds Start. Work that continues afterwards must not use this context;
@@ -50,7 +50,7 @@ func startOne(ctx context.Context, svc Service, timeout, stopTimeout time.Durati
 	defer cancel()
 	errc := make(chan error, 1)
 	go func() {
-		errc <- catch(name, func() error { return svc.Start(sctx) })
+		errc <- Recover(name, func() error { return svc.Start(sctx) })
 	}()
 	ready, err := takeStart(sctx, errc)
 	if ready {
@@ -142,7 +142,7 @@ func stopOne(ctx context.Context, svc Service, fallback time.Duration, logger *s
 	sctx = context.WithValue(sctx, stopGraceKey{}, timeout)
 	errc := make(chan error, 1)
 	go func() {
-		errc <- catch(name, func() error { return svc.Stop(sctx) })
+		errc <- Recover(name, func() error { return svc.Stop(sctx) })
 	}()
 	select {
 	case err := <-errc:
