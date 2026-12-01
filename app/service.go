@@ -40,6 +40,12 @@ import (
 // deadline. The context passed to Stop carries the caller's values and a
 // deadline that belongs to this service alone. It is not the context passed
 // to Start.
+//
+// If Stop is still running when that deadline passes, Run reports
+// context.DeadlineExceeded and waits the same duration again before it stops
+// the next service. Return when the context is canceled. A Stop that is still
+// running after the extra wait is logged and returned as ErrStopAbandoned,
+// and the next service stops anyway, so one stuck Stop cannot hang shutdown.
 type Service interface {
 	Start(ctx context.Context) error
 	Stop(ctx context.Context) error
@@ -47,7 +53,8 @@ type Service interface {
 
 // StopTimeouter is implemented by a service that needs its own stop deadline.
 // A positive duration replaces the app-wide stop timeout for that service
-// only. Other services keep the full app-wide budget.
+// only, and is also how long Run waits after that deadline before it abandons
+// the call. Other services keep the full app-wide budget.
 type StopTimeouter interface {
 	StopTimeout() time.Duration
 }
@@ -80,11 +87,15 @@ func (e *PanicError) Error() string {
 // Start launches fn and returns. Stop cancels the context passed to fn and
 // waits for it to return. That context carries the values from the context
 // given to Run, including the ones Fail and Logger read, and is canceled
-// only by Stop. A start timeout does not end it. A nil return, or
-// context.Canceled after Stop, does not shut the app down. Any other error
-// does, and Run returns it. A function that returns nil while the app is
-// still running is logged and otherwise ignored; the rest of the app keeps
-// running.
+// only by Stop. A start timeout does not end it. If fn is still running when
+// the stop deadline passes, Stop keeps waiting for the same duration again.
+// That wait is the one Run is already in, and Run reports the timeout. A
+// function still running after that extra wait is abandoned: Stop returns
+// ErrStopAbandoned, and shutdown continues.
+// A nil return, or context.Canceled after Stop, does not shut the app down.
+// Any other error does, and Run returns it. A function that returns nil while
+// the app is still running is logged and otherwise ignored; the rest of the
+// app keeps running.
 func RunFunc(name string, fn func(context.Context) error) Service {
 	if name == "" {
 		name = "runner"
@@ -145,12 +156,33 @@ func (r *runner) Stop(ctx context.Context) error {
 	if r.done == nil {
 		return nil
 	}
+	// Read the extra wait before blocking. Without the value stopOne stores,
+	// the grace is the time left until the deadline, and that is zero once
+	// the deadline has fired.
+	grace := stopGraceOf(ctx)
 	select {
 	case <-r.done:
 		return nil
 	case <-ctx.Done():
+		select {
+		case <-r.done:
+			return nil
+		default:
+			return r.finishAfterDeadline(ctx, grace)
+		}
+	}
+}
+
+// finishAfterDeadline reports ctx's error and keeps waiting for fn.
+// Returning here at the deadline would let the next service stop, and the
+// process exit, while fn is still running. grace is the same duration as the
+// deadline that just fired. A function still running after that is abandoned.
+func (r *runner) finishAfterDeadline(ctx context.Context, grace time.Duration) error {
+	_, finished := waitPastDeadline(grace, r.done)
+	if finished {
 		return ctx.Err()
 	}
+	return fmt.Errorf("%w: %w", ErrStopAbandoned, ctx.Err())
 }
 
 type closerService struct {

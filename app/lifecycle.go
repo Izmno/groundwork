@@ -110,6 +110,11 @@ func wrapStart(name string, logger *slog.Logger, err error) error {
 // errors.Is(err, context.DeadlineExceeded) still holds when a timeout was set.
 var ErrStopAbandoned = errors.New("still running after stop grace")
 
+// stopGraceKey carries the extra wait that follows a stop deadline.
+// RunFunc reads it so its function is bounded by the same duration stopOne
+// waits. A missing value falls back to the deadline on the context.
+type stopGraceKey struct{}
+
 // stopOne stops svc.
 //
 // The context passed to Stop carries the caller's values and this service's
@@ -118,7 +123,9 @@ var ErrStopAbandoned = errors.New("still running after stop grace")
 // Stop is given the same duration again. A call that returns during that
 // extra wait still holds reverse order, including whatever error it returns.
 // A call that is still running when the extra wait ends is abandoned and
-// logged. Waiting forever would let one stuck Stop hang shutdown.
+// logged. Waiting forever would let one stuck Stop hang shutdown. RunFunc
+// applies that same extra wait to its function, because Stop returning at
+// the deadline would otherwise leave the function running.
 func stopOne(ctx context.Context, svc Service, fallback time.Duration, logger *slog.Logger) error {
 	name := serviceName(svc)
 	timeout := fallback
@@ -132,6 +139,7 @@ func stopOne(ctx context.Context, svc Service, fallback time.Duration, logger *s
 	base := context.WithoutCancel(ctx)
 	sctx, cancel := hookContext(base, timeout)
 	defer cancel()
+	sctx = context.WithValue(sctx, stopGraceKey{}, timeout)
 	errc := make(chan error, 1)
 	go func() {
 		errc <- catch(name, func() error { return svc.Stop(sctx) })
@@ -192,6 +200,37 @@ func lateStopResult(name string, timeoutErr, stopErr error, logger *slog.Logger)
 		return fmt.Errorf("stop %s: %w", name, timeoutErr)
 	}
 	return fmt.Errorf("stop %s: %w: %w", name, timeoutErr, stopErr)
+}
+
+// stopGraceOf is the extra wait after ctx's deadline.
+// The app sets it to the service's stop timeout. Without that value, the
+// grace is the timeout still remaining on ctx, which is the full deadline
+// when read at the start of Stop.
+func stopGraceOf(ctx context.Context) time.Duration {
+	if ctx != nil {
+		if d, ok := ctx.Value(stopGraceKey{}).(time.Duration); ok {
+			if d < 0 {
+				return 0
+			}
+			return d
+		}
+	}
+	return contextTimeout(ctx)
+}
+
+func contextTimeout(ctx context.Context) time.Duration {
+	if ctx == nil {
+		return 0
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return 0
+	}
+	remain := time.Until(deadline)
+	if remain < 0 {
+		return 0
+	}
+	return remain
 }
 
 // waitPastDeadline waits up to grace for ready. A non-positive grace does not
