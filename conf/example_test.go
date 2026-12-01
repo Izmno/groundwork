@@ -41,6 +41,23 @@ func ExampleExplain() {
 	// [env] APP_NAME (Name) = "orders"
 }
 
+func ExampleLoad_notEmpty() {
+	type config struct {
+		URL     string   `conf:"required,notempty"`
+		Brokers []string `conf:"notempty"`
+	}
+	// An empty variable is present, so required passes and notempty fails.
+	_, err := conf.Load[config](conf.FromMap(map[string]string{
+		"URL":     "",
+		"BROKERS": "",
+	}))
+	fmt.Println(err)
+	// Output:
+	// conf: 2 problems
+	//   - URL (URL): value is empty
+	//   - BROKERS (Brokers): value is empty
+}
+
 func ExampleError() {
 	type config struct {
 		Port int    `conf:"required"`

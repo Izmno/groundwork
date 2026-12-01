@@ -30,6 +30,8 @@ type Field struct {
 	HasDefault bool
 	// Required reports whether the variable must be present.
 	Required bool
+	// NotEmpty reports whether an empty string, slice, or map is a load error.
+	NotEmpty bool
 	// Secret reports whether the value is masked and may be read from Env_FILE.
 	Secret bool
 	// Description is the desc tag.
@@ -138,19 +140,21 @@ func Explain(v any, opts ...Option) (string, error) {
 }
 
 // Markdown renders Describe as a table suitable for a README.
+// The Not empty column is yes when the notempty flag is set.
 func Markdown[T any](opts ...Option) (string, error) {
 	fields, err := Describe[T](opts...)
 	if err != nil {
 		return "", err
 	}
 	var b strings.Builder
-	b.WriteString("| Variable | Type | Required | Secret | Default | Description |\n")
-	b.WriteString("| --- | --- | --- | --- | --- | --- |\n")
+	b.WriteString("| Variable | Type | Required | Not empty | Secret | Default | Description |\n")
+	b.WriteString("| --- | --- | --- | --- | --- | --- | --- |\n")
 	for _, f := range fields {
-		fmt.Fprintf(&b, "| `%s` | `%s` | %s | %s | %s | %s |\n",
+		fmt.Fprintf(&b, "| `%s` | `%s` | %s | %s | %s | %s | %s |\n",
 			f.Env,
 			strings.ReplaceAll(f.Type, "|", "\\|"),
 			yesNo(f.Required),
+			yesNo(f.NotEmpty),
 			yesNo(f.Secret),
 			markdownDefault(f),
 			escapeCell(f.Description),
@@ -162,8 +166,8 @@ func Markdown[T any](opts ...Option) (string, error) {
 // DotEnv renders Describe as the body of a .env.example file.
 //
 // Each field is a comment block followed by one assignment. The block is the
-// desc tag, one line at a time, then a "# type: T" line. The words "required"
-// and "secret" are added to that line when those flags are set.
+// desc tag, one line at a time, then a "# type: T" line. The words "required",
+// "notempty", and "secret" are added to that line when those flags are set.
 //
 // A default that is not secret is written as NAME=value and left active, so a
 // dotenv loader sets it. An explicit empty default is still written as NAME=.
@@ -199,6 +203,9 @@ func writeDotEnvField(b *strings.Builder, f Field) {
 	fmt.Fprintf(b, "# type: %s", f.Type)
 	if f.Required {
 		b.WriteString(" required")
+	}
+	if f.NotEmpty {
+		b.WriteString(" notempty")
 	}
 	if f.Secret {
 		b.WriteString(" secret")
@@ -244,6 +251,7 @@ func fieldsOf(sch *schema) []Field {
 			Default:     f.def,
 			HasDefault:  f.hasDef,
 			Required:    f.required,
+			NotEmpty:    f.notEmpty,
 			Secret:      f.secret,
 			Description: f.desc,
 		})
