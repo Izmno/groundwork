@@ -30,7 +30,7 @@ type Field struct {
 	HasDefault bool
 	// Required reports whether the variable must be present.
 	Required bool
-	// NotEmpty reports whether the notempty flag is set.
+	// NotEmpty reports whether an empty string, slice, or map is a load error.
 	NotEmpty bool
 	// Secret reports whether the value is masked and may be read from Env_FILE.
 	Secret bool
