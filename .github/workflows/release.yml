@@ -1,0 +1,195 @@
+name: Release
+
+# Pushing a vMAJOR.MINOR.PATCH tag is the publish step. This workflow does
+# not create the git tag. It checks that the CI workflow passed for the
+# tagged commit, then opens a GitHub Release from the matching CHANGELOG
+# section.
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  release:
+    name: release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the tagged commit
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Require a semver tag on main
+        id: tag
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          python3 - <<'PY'
+          import os
+          import re
+          import sys
+
+          tag = os.environ["TAG"]
+          if not re.fullmatch(r"v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", tag):
+              sys.exit(
+                  "refusing tag: only vMAJOR.MINOR.PATCH is published"
+              )
+          version = tag[1:]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"tag={tag}\n")
+              fh.write(f"version={version}\n")
+          PY
+          head=$(git rev-parse HEAD)
+          if [ "$head" != "$GITHUB_SHA" ]; then
+            echo "checkout is not the tagged commit" >&2
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "tagged commit is not on origin/main" >&2
+            exit 1
+          fi
+
+      - name: Wait until CI has passed for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # A run object should show up quickly. Once it exists, wait for it
+          # to finish. CI is the push to main, not this tag.
+          missing_deadline=$((SECONDS + 300))
+          done_deadline=$((SECONDS + 1800))
+          while true; do
+            gh run list \
+              --repo "$GITHUB_REPOSITORY" \
+              --workflow ci.yml \
+              --commit "$GITHUB_SHA" \
+              --limit 100 \
+              --json databaseId,status,conclusion,createdAt,headSha,url \
+              > /tmp/ci-runs.json
+            decision=$(python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          runs = json.load(open("/tmp/ci-runs.json", encoding="utf-8"))
+          sha = os.environ["GITHUB_SHA"]
+          pending = {
+              "queued",
+              "in_progress",
+              "waiting",
+              "requested",
+              "pending",
+              "action_required",
+          }
+          runs = [run for run in runs if run.get("headSha") == sha]
+          if not runs:
+              print("missing")
+              raise SystemExit
+          if any((run.get("status") or "") in pending for run in runs):
+              print("pending")
+              raise SystemExit
+          runs.sort(key=lambda run: (run.get("createdAt") or "", run.get("databaseId") or 0))
+          latest = runs[-1]
+          conclusion = latest.get("conclusion") or ""
+          url = latest.get("url") or ""
+          print(f"latest CI run: {conclusion} {url}", file=sys.stderr)
+          print("ok" if conclusion == "success" else "failed")
+          PY
+            )
+            echo "CI decision: $decision"
+            case "$decision" in
+              ok)
+                exit 0
+                ;;
+              pending)
+                if (( SECONDS >= done_deadline )); then
+                  echo "CI did not finish within 30 minutes" >&2
+                  exit 1
+                fi
+                sleep 30
+                ;;
+              missing)
+                if (( SECONDS >= missing_deadline )); then
+                  echo "no CI workflow run for this commit" >&2
+                  echo "CI runs on a push to main. It does not run on the tag." >&2
+                  exit 1
+                fi
+                sleep 20
+                ;;
+              failed)
+                echo "the latest CI run for this commit did not succeed" >&2
+                exit 1
+                ;;
+              *)
+                echo "unexpected CI decision" >&2
+                exit 1
+                ;;
+            esac
+          done
+
+      - name: Create the GitHub Release from CHANGELOG.md
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import datetime
+          import os
+          import re
+          import sys
+
+          tag = os.environ["TAG"]
+          version = os.environ["VERSION"]
+          if not re.fullmatch(r"v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", tag):
+              sys.exit("refusing tag: only vMAJOR.MINOR.PATCH is published")
+          if version != tag[1:]:
+              sys.exit("version output does not match the tag")
+
+          text = open("CHANGELOG.md", encoding="utf-8").read()
+          headings = list(
+              re.finditer(
+                  rf"^## \[{re.escape(version)}\] - (\d{{4}}-\d{{2}}-\d{{2}})\s*$",
+                  text,
+                  re.M,
+              )
+          )
+          if len(headings) != 1:
+              sys.exit(
+                  "CHANGELOG.md needs exactly one heading of the form "
+                  f"'## [{version}] - YYYY-MM-DD' "
+                  f"(found {len(headings)}). "
+                  "Replace Unreleased with the release date before tagging."
+              )
+          try:
+              datetime.date.fromisoformat(headings[0].group(1))
+          except ValueError as err:
+              sys.exit(f"changelog date is not a calendar date: {err}")
+
+          rest = text[headings[0].end():]
+          if rest.startswith("\n"):
+              rest = rest[1:]
+          lines = []
+          for line in rest.splitlines():
+              if line.startswith("## "):
+                  break
+              if re.match(r"^\[[^\]]+\]:\s+\S", line):
+                  break
+              lines.append(line)
+          notes = "\n".join(lines).strip()
+          if not notes:
+              sys.exit("CHANGELOG.md has no notes under the version heading")
+          with open("/tmp/release-notes.md", "w", encoding="utf-8") as fh:
+              fh.write(notes + "\n")
+          PY
+          gh release create "$TAG" \
+            --verify-tag \
+            --title "$TAG" \
+            --notes-file /tmp/release-notes.md
