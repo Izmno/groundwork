@@ -119,8 +119,10 @@ func (a *App) setState(s State) { a.state.Store(int32(s)) }
 // app is running, the same events are a clean shutdown.
 //
 // The context passed to Stop keeps the values from ctx and is not canceled
-// when ctx is; each service has its own deadline. A second signal exits the
-// process with status 1.
+// when ctx is; each service has its own deadline. A Stop still running at
+// that deadline is a timeout. Run waits the same duration again before the
+// next service stops, then abandons the call if it has not returned.
+// A second signal exits the process with status 1.
 //
 // WithDrainDelay pauses in StateDraining before services stop. Canceling ctx,
 // or a signal, during that pause ends it and stopping continues. The cancel

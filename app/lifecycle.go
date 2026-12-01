@@ -104,6 +104,28 @@ func wrapStart(name string, logger *slog.Logger, err error) error {
 	return fmt.Errorf("start %s: %w", name, err)
 }
 
+// ErrStopAbandoned is returned when a service is still running after its stop
+// deadline and the extra wait that follows. Run has continued with the next
+// service. The error also wraps the deadline's context error, so
+// errors.Is(err, context.DeadlineExceeded) still holds when a timeout was set.
+var ErrStopAbandoned = errors.New("still running after stop grace")
+
+// stopGraceKey carries the extra wait that follows a stop deadline.
+// RunFunc reads it so its function is bounded by the same duration stopOne
+// waits. A missing value falls back to the deadline on the context.
+type stopGraceKey struct{}
+
+// stopOne stops svc.
+//
+// The context passed to Stop carries the caller's values and this service's
+// own deadline. A Stop that is still running when the deadline passes is a
+// timeout: the error is reported, and the next service is not stopped yet.
+// Stop is given the same duration again. A call that returns during that
+// extra wait still holds reverse order, including whatever error it returns.
+// A call that is still running when the extra wait ends is abandoned and
+// logged. Waiting forever would let one stuck Stop hang shutdown. RunFunc
+// applies that same extra wait to its function, because Stop returning at
+// the deadline would otherwise leave the function running.
 func stopOne(ctx context.Context, svc Service, fallback time.Duration, logger *slog.Logger) error {
 	name := serviceName(svc)
 	timeout := fallback
@@ -117,20 +139,123 @@ func stopOne(ctx context.Context, svc Service, fallback time.Duration, logger *s
 	base := context.WithoutCancel(ctx)
 	sctx, cancel := hookContext(base, timeout)
 	defer cancel()
+	sctx = context.WithValue(sctx, stopGraceKey{}, timeout)
 	errc := make(chan error, 1)
 	go func() {
 		errc <- catch(name, func() error { return svc.Stop(sctx) })
 	}()
 	select {
 	case err := <-errc:
-		if err == nil {
-			logger.Info("stopped", "service", name)
-			return nil
-		}
-		logPanic(logger, err)
-		return fmt.Errorf("stop %s: %w", name, err)
+		return finishStop(name, logger, err)
 	case <-sctx.Done():
-		return fmt.Errorf("stop %s: %w", name, sctx.Err())
+		// Prefer a result that is already in hand. A Stop that returns as the
+		// deadline fires must not be charged the extra wait.
+		select {
+		case err := <-errc:
+			return finishStop(name, logger, err)
+		default:
+			return waitStopGrace(name, timeout, sctx.Err(), errc, logger)
+		}
+	}
+}
+
+func finishStop(name string, logger *slog.Logger, err error) error {
+	if err == nil {
+		logger.Info("stopped", "service", name)
+		return nil
+	}
+	logPanic(logger, err)
+	return fmt.Errorf("stop %s: %w", name, err)
+}
+
+// waitStopGrace holds off the next service until Stop returns or the extra
+// wait ends. timeoutErr is the deadline error already observed.
+func waitStopGrace(name string, timeout time.Duration, timeoutErr error, errc <-chan error, logger *slog.Logger) error {
+	logger.Warn("stop timed out; waiting before the next service",
+		"service", name, "timeout", timeout.String(), "grace", timeout.String())
+	err, finished := waitPastDeadline(timeout, errc)
+	if !finished {
+		logger.Error("stop abandoned; still running after grace",
+			"service", name, "grace", timeout.String())
+		return fmt.Errorf("stop %s: %w: %w", name, ErrStopAbandoned, timeoutErr)
+	}
+	return lateStopResult(name, timeoutErr, err, logger)
+}
+
+func lateStopResult(name string, timeoutErr, stopErr error, logger *slog.Logger) error {
+	if errors.Is(stopErr, ErrStopAbandoned) {
+		logger.Error("stop abandoned; still running after grace",
+			"service", name, "err", stopErr)
+		return fmt.Errorf("stop %s: %w", name, stopErr)
+	}
+	logPanic(logger, stopErr)
+	if stopErr != nil {
+		logger.Warn("stop finished after timeout", "service", name, "err", stopErr)
+	} else {
+		logger.Warn("stop finished after timeout", "service", name)
+	}
+	// A result that is only the deadline does not add a second copy of it.
+	// Any other error from Stop is kept alongside the timeout.
+	if stopErr == nil || errors.Is(timeoutErr, stopErr) {
+		return fmt.Errorf("stop %s: %w", name, timeoutErr)
+	}
+	return fmt.Errorf("stop %s: %w: %w", name, timeoutErr, stopErr)
+}
+
+// stopGraceOf is the extra wait after ctx's deadline.
+// The app sets it to the service's stop timeout. Without that value, the
+// grace is the timeout still remaining on ctx, which is the full deadline
+// when read at the start of Stop.
+func stopGraceOf(ctx context.Context) time.Duration {
+	if ctx != nil {
+		if d, ok := ctx.Value(stopGraceKey{}).(time.Duration); ok {
+			if d < 0 {
+				return 0
+			}
+			return d
+		}
+	}
+	return contextTimeout(ctx)
+}
+
+func contextTimeout(ctx context.Context) time.Duration {
+	if ctx == nil {
+		return 0
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return 0
+	}
+	remain := time.Until(deadline)
+	if remain < 0 {
+		return 0
+	}
+	return remain
+}
+
+// waitPastDeadline waits up to grace for ready. A non-positive grace does not
+// wait. A value that arrives as the timer fires counts as finished.
+func waitPastDeadline[T any](grace time.Duration, ready <-chan T) (v T, finished bool) {
+	if grace <= 0 {
+		select {
+		case v = <-ready:
+			return v, true
+		default:
+			return v, false
+		}
+	}
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+	select {
+	case v = <-ready:
+		return v, true
+	case <-timer.C:
+		select {
+		case v = <-ready:
+			return v, true
+		default:
+			return v, false
+		}
 	}
 }
 

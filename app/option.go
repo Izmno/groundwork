@@ -59,6 +59,15 @@ func WithStartTimeout(d time.Duration) Option {
 // StopTimeouter, and by each stop hook. Each of them receives the full
 // duration rather than a share of one clock. Zero or negative waits until the
 // service returns. The default is 15 seconds.
+//
+// The deadline is on the context passed to Stop. A Stop that is still running
+// when it passes is reported as context.DeadlineExceeded, and Run waits the
+// same duration again before stopping the next service. RunFunc stays inside
+// that wait until its function returns, so the extra time is not added twice.
+// A call that is still running after the extra wait is logged as abandoned
+// (ErrStopAbandoned) and shutdown continues, so a stuck Stop cannot hold the
+// process open forever. Stop hooks are called directly: a hook that ignores
+// its deadline blocks until it returns.
 func WithStopTimeout(d time.Duration) Option {
 	return func(a *App) {
 		if d < 0 {
