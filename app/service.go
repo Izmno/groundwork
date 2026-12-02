@@ -104,7 +104,11 @@ func RunFunc(name string, fn func(context.Context) error) Service {
 }
 
 // FromCloser adapts an already-open io.Closer.
-// Start checks that c is non-nil. Stop calls Close.
+// Start checks that c is non-nil. Stop calls Close with no context.
+//
+// FromCloser always calls Close() error. A close that should see the stop
+// deadline is [FromContextCloser], including a Shutdown(context.Context) error
+// or Close(context.Context) error method.
 func FromCloser(name string, c io.Closer) Service {
 	if name == "" {
 		name = serviceName(c)
