@@ -1,6 +1,7 @@
 package conf
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -185,6 +186,98 @@ func TestRequiredSecretFileCountsAsSet(t *testing.T) {
 	if err == nil || err.Error() != want {
 		t.Fatalf("error =\n%v\nwant\n%s", err, want)
 	}
+}
+
+// checkedDB is the regression fixture for a required field under a nil pointer.
+// Validate reports once the pointer exists, which is how a skipped nil group
+// is distinguished from a group Load had to allocate.
+type checkedDB struct {
+	URL string `conf:"required"`
+}
+
+func (d checkedDB) Validate() error {
+	if d.URL == "" {
+		return errors.New("inner checked")
+	}
+	return nil
+}
+
+// TestRequiredAllocatesNilStructPointer locks the documented rule that a nil
+// struct pointer is allocated when a field inside it is required, even when
+// that variable is missing and nothing else in the subtree was set.
+func TestRequiredAllocatesNilStructPointer(t *testing.T) {
+	t.Parallel()
+
+	t.Run("missing", func(t *testing.T) {
+		t.Parallel()
+		type config struct {
+			DB *checkedDB
+		}
+		cfg, err := Load[config](FromMap(nil))
+		want := strings.Join([]string{
+			"conf: 2 problems",
+			"  - DB_URL (DB.URL): required variable is not set",
+			"  - DB (DB): inner checked",
+		}, "\n")
+		if err == nil || err.Error() != want {
+			t.Fatalf("error =\n%v\nwant\n%s", err, want)
+		}
+		if cfg.DB == nil {
+			t.Fatal("required field did not allocate the parent pointer")
+		}
+		if cfg.DB.URL != "" {
+			t.Fatalf("url = %q", cfg.DB.URL)
+		}
+	})
+
+	t.Run("nested", func(t *testing.T) {
+		t.Parallel()
+		type config struct {
+			Outer *struct {
+				Inner *struct {
+					URL string `conf:"required"`
+				}
+			}
+		}
+		cfg, err := Load[config](FromMap(nil))
+		const want = "conf: 1 problem\n  - OUTER_INNER_URL (Outer.Inner.URL): required variable is not set"
+		if err == nil || err.Error() != want {
+			t.Fatalf("error =\n%v\nwant\n%s", err, want)
+		}
+		if cfg.Outer == nil || cfg.Outer.Inner == nil {
+			t.Fatalf("pointers = %#v", cfg.Outer)
+		}
+	})
+
+	t.Run("present value", func(t *testing.T) {
+		t.Parallel()
+		type config struct {
+			DB *checkedDB
+		}
+		cfg, err := Load[config](FromMap(map[string]string{"DB_URL": "postgres://db"}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.DB == nil || cfg.DB.URL != "postgres://db" {
+			t.Fatalf("%#v", cfg.DB)
+		}
+	})
+
+	t.Run("optional stays nil", func(t *testing.T) {
+		t.Parallel()
+		type config struct {
+			DB *struct {
+				URL string
+			}
+		}
+		cfg, err := Load[config](FromMap(nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.DB != nil {
+			t.Fatal("optional group should stay nil")
+		}
+	})
 }
 
 func TestMustLoadNamesTheMissingVariable(t *testing.T) {

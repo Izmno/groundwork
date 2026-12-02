@@ -146,6 +146,12 @@ func apply(root reflect.Value, sch *schema, s *settings, useEnv bool) []Problem 
 		if f.broken || !f.required {
 			continue
 		}
+		// A required field allocates nil struct pointers along its path,
+		// including when the variable is missing and nothing else was applied.
+		// The leaf itself stays unchanged.
+		if err := walk.Ensure(root, f.index); err != nil {
+			ps = append(ps, Problem{Op: OpParse, Env: f.env, Path: f.path, Msg: err.Error(), Err: err})
+		}
 		if !leafPresent(s, f) {
 			ps = append(ps, Problem{
 				Op:   OpRequired,
