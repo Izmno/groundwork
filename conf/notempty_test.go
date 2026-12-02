@@ -499,8 +499,10 @@ func TestNotEmptyInMarkdownAndDotEnv(t *testing.T) {
 		"| Variable | Type | Required | Not empty | Secret | Default | Description |",
 		"| --- | --- | --- | --- | --- | --- | --- |",
 		"| `APP_URL` | `string` | yes | yes |  |  | Database URL |",
-		"| `APP_HOSTS` | `list of string separated by \",\"` |  | yes | yes |  | Broker list |",
+		"| `APP_HOSTS` or `APP_HOSTS_FILE` | `list of string separated by \",\"` |  | yes | yes |  | Broker list |",
 		"| `APP_NAME` | `string` |  |  |  | `local` |  |",
+		"",
+		"A secret may be set with the variable or with the variable plus `_FILE`, a path to a file. Trailing newlines are removed. When both are set, the variable wins, even if it is empty.",
 		"",
 	}, "\n")
 	if md != wantMD {
@@ -517,7 +519,9 @@ func TestNotEmptyInMarkdownAndDotEnv(t *testing.T) {
 		"",
 		"# Broker list",
 		"# type: list of string separated by \",\" notempty secret",
+		"# APP_HOSTS_FILE is a path to a file. Trailing newlines are removed. APP_HOSTS wins when both are set, even if APP_HOSTS is empty.",
 		"# APP_HOSTS=",
+		"# APP_HOSTS_FILE=",
 		"",
 		"# type: string",
 		"APP_NAME=local",

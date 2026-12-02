@@ -3,6 +3,8 @@ package conf_test
 import (
 	"log/slog"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -103,11 +105,15 @@ func TestMarkdownAndDotEnv(t *testing.T) {
 		"",
 		"# API token",
 		"# type: string secret",
+		"# APP_TOKEN_FILE is a path to a file. Trailing newlines are removed. APP_TOKEN wins when both are set, even if APP_TOKEN is empty.",
 		"# APP_TOKEN=",
+		"# APP_TOKEN_FILE=",
 		"",
 		"# Required key",
 		"# type: string required secret",
+		"# APP_KEY_FILE is a path to a file. Trailing newlines are removed. APP_KEY wins when both are set, even if APP_KEY is empty.",
 		"APP_KEY=",
+		"# APP_KEY_FILE=",
 		"",
 	}, "\n")
 	if env != want {
@@ -170,7 +176,9 @@ func TestDotEnvOptionalNonStringLoads(t *testing.T) {
 		"",
 		"# Drain grace",
 		"# type: duration (e.g. 300ms) secret",
+		"# X_GRACE_FILE is a path to a file. Trailing newlines are removed. X_GRACE wins when both are set, even if X_GRACE is empty.",
 		"# X_GRACE=",
+		"# X_GRACE_FILE=",
 		"",
 		"# HTTP port",
 		"# type: int",
@@ -182,7 +190,9 @@ func TestDotEnvOptionalNonStringLoads(t *testing.T) {
 		"",
 		"# API token",
 		"# type: string secret",
+		"# X_TOKEN_FILE is a path to a file. Trailing newlines are removed. X_TOKEN wins when both are set, even if X_TOKEN is empty.",
 		"# X_TOKEN=",
+		"# X_TOKEN_FILE=",
 		"",
 	}, "\n")
 	if out != want {
@@ -366,6 +376,120 @@ func (*hintHost) UnmarshalText([]byte) error { return nil }
 type painted string
 
 func (painted) ConfType() string { return "red|blue" }
+
+func TestSecretFileInGeneratedDocs(t *testing.T) {
+	t.Parallel()
+	type config struct {
+		Token string `conf:"secret" desc:"API token"`
+		Key   string `conf:"required,secret" env:"/API_KEY" desc:"Required key"`
+		Plain string `desc:"Visible"`
+	}
+	fields, err := conf.Describe[config](conf.Prefix("APP"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	byEnv := map[string]conf.Field{}
+	for _, f := range fields {
+		byEnv[f.Env] = f
+	}
+	if byEnv["APP_TOKEN"].File != "APP_TOKEN_FILE" || !byEnv["APP_TOKEN"].Secret {
+		t.Fatalf("token %#v", byEnv["APP_TOKEN"])
+	}
+	if byEnv["API_KEY"].File != "API_KEY_FILE" {
+		t.Fatalf("absolute secret file = %q", byEnv["API_KEY"].File)
+	}
+	if byEnv["APP_PLAIN"].File != "" || byEnv["APP_PLAIN"].Secret {
+		t.Fatalf("plain %#v", byEnv["APP_PLAIN"])
+	}
+
+	md, err := conf.Markdown[config](conf.Prefix("APP"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantMD := strings.Join([]string{
+		"| Variable | Type | Required | Not empty | Secret | Default | Description |",
+		"| --- | --- | --- | --- | --- | --- | --- |",
+		"| `APP_TOKEN` or `APP_TOKEN_FILE` | `string` |  |  | yes |  | API token |",
+		"| `API_KEY` or `API_KEY_FILE` | `string` | yes |  | yes |  | Required key |",
+		"| `APP_PLAIN` | `string` |  |  |  |  | Visible |",
+		"",
+		"A secret may be set with the variable or with the variable plus `_FILE`, a path to a file. Trailing newlines are removed. When both are set, the variable wins, even if it is empty.",
+		"",
+	}, "\n")
+	if md != wantMD {
+		t.Fatalf("markdown =\n%s\nwant\n%s", md, wantMD)
+	}
+	if strings.Contains(md, "APP_PLAIN_FILE") {
+		t.Fatalf("non-secret gained a file variable:\n%s", md)
+	}
+
+	out, err := conf.DotEnv[config](conf.Prefix("APP"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantEnv := strings.Join([]string{
+		"# API token",
+		"# type: string secret",
+		"# APP_TOKEN_FILE is a path to a file. Trailing newlines are removed. APP_TOKEN wins when both are set, even if APP_TOKEN is empty.",
+		"# APP_TOKEN=",
+		"# APP_TOKEN_FILE=",
+		"",
+		"# Required key",
+		"# type: string required secret",
+		"# API_KEY_FILE is a path to a file. Trailing newlines are removed. API_KEY wins when both are set, even if API_KEY is empty.",
+		"API_KEY=",
+		"# API_KEY_FILE=",
+		"",
+		"# Visible",
+		"# type: string",
+		"# APP_PLAIN=",
+		"",
+	}, "\n")
+	if out != wantEnv {
+		t.Fatalf("dotenv =\n%s\nwant\n%s", out, wantEnv)
+	}
+	parsed := parseDotEnv(out)
+	if _, ok := parsed["APP_TOKEN"]; ok {
+		t.Fatal("optional secret was active in the sample")
+	}
+	if _, ok := parsed["APP_TOKEN_FILE"]; ok {
+		t.Fatal("APP_TOKEN_FILE was active in the sample")
+	}
+	if _, ok := parsed["API_KEY_FILE"]; ok {
+		t.Fatal("API_KEY_FILE was active in the sample")
+	}
+	if value, ok := parsed["API_KEY"]; !ok || value != "" {
+		t.Fatalf("required secret sample = %#v", parsed)
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "token")
+	if err := os.WriteFile(path, []byte("s3cret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := conf.Load[config](conf.Prefix("APP"), conf.FromMap(map[string]string{
+		byEnv["APP_TOKEN"].File: path,
+		"API_KEY":               "present",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Token != "s3cret" {
+		t.Fatalf("Token = %q, want the file named by Field.File", loaded.Token)
+	}
+	// An empty variable wins, including over the file the docs mention.
+	emptyWins, err := conf.Load[config](conf.Prefix("APP"), conf.FromMap(map[string]string{
+		"APP_TOKEN":      "",
+		"APP_TOKEN_FILE": path,
+		"API_KEY":        "present",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if emptyWins.Token != "" {
+		t.Fatalf("Token = %q, want the empty variable to win", emptyWins.Token)
+	}
+}
 
 func TestConfTypeName(t *testing.T) {
 	t.Parallel()

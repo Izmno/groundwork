@@ -215,6 +215,15 @@ func emptyProblem(f *leaf) Problem {
 	return p
 }
 
+// fileVarSuffix is appended to a secret's variable to name the file that
+// holds the value. Load, strict mode, and generated docs share this suffix.
+const fileVarSuffix = "_FILE"
+
+// fileVar is the environment variable that names a file for the secret env.
+func fileVar(env string) string {
+	return env + fileVarSuffix
+}
+
 func lookupLeaf(s *settings, f *leaf) (raw string, ok bool, err error) {
 	if v, found := s.lookup(f.env); found {
 		return v, true, nil
@@ -222,13 +231,13 @@ func lookupLeaf(s *settings, f *leaf) (raw string, ok bool, err error) {
 	if !f.secret {
 		return "", false, nil
 	}
-	path, found := s.lookup(f.env + "_FILE")
+	path, found := s.lookup(fileVar(f.env))
 	if !found {
 		return "", false, nil
 	}
 	path = strings.TrimSpace(path)
 	if path == "" {
-		return "", true, fmt.Errorf("%s_FILE is empty", f.env)
+		return "", true, fmt.Errorf("%s is empty", fileVar(f.env))
 	}
 	text, readErr := readSecretFile(path)
 	if readErr != nil {
@@ -242,7 +251,7 @@ func leafPresent(s *settings, f *leaf) bool {
 		return true
 	}
 	if f.secret {
-		if _, ok := s.lookup(f.env + "_FILE"); ok {
+		if _, ok := s.lookup(fileVar(f.env)); ok {
 			return true
 		}
 	}
@@ -281,7 +290,7 @@ func parseProblem(f *leaf, raw string, err error) Problem {
 func fileProblem(f *leaf, err error) Problem {
 	return Problem{
 		Op:     OpFile,
-		Env:    f.env + "_FILE",
+		Env:    fileVar(f.env),
 		Path:   f.path,
 		Secret: true,
 		Msg:    err.Error(),
