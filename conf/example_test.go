@@ -2,6 +2,7 @@ package conf_test
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/Izmno/groundwork/conf"
 )
@@ -56,6 +57,55 @@ func ExampleLoad_notEmpty() {
 	// conf: 2 problems
 	//   - URL (URL): value is empty
 	//   - BROKERS (Brokers): value is empty
+}
+
+type clock string
+
+func (clock) ConfType() string { return "HH:MM" }
+
+func ExampleMarkdown() {
+	type config struct {
+		Open  clock         `desc:"Opening time"`
+		Token string        `conf:"secret" desc:"API token"`
+		Wait  time.Duration `default:"5s" desc:"How long to wait"`
+	}
+	out, err := conf.Markdown[config](conf.Prefix("APP"))
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	fmt.Print(out)
+	// Output:
+	// | Variable | Type | Required | Not empty | Secret | Default | Description |
+	// | --- | --- | --- | --- | --- | --- | --- |
+	// | `APP_OPEN` | `HH:MM` |  |  |  |  | Opening time |
+	// | `APP_TOKEN` or `APP_TOKEN_FILE` | `string` |  |  | yes |  | API token |
+	// | `APP_WAIT` | `duration (e.g. 300ms)` |  |  |  | `5s` | How long to wait |
+	//
+	// A secret may be set with the variable or with the variable plus `_FILE`, a path to a file. Trailing newlines are removed. When both are set, the variable wins, even if it is empty.
+}
+
+func ExampleDotEnv() {
+	type config struct {
+		Token string `conf:"secret" desc:"API token"`
+		Open  clock  `desc:"Opening time"`
+	}
+	out, err := conf.DotEnv[config](conf.Prefix("APP"))
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	fmt.Print(out)
+	// Output:
+	// # API token
+	// # type: string secret
+	// # APP_TOKEN_FILE is a path to a file. Trailing newlines are removed. APP_TOKEN wins when both are set, even if APP_TOKEN is empty.
+	// # APP_TOKEN=
+	// # APP_TOKEN_FILE=
+	//
+	// # Opening time
+	// # type: HH:MM
+	// # APP_OPEN=
 }
 
 func ExampleError() {

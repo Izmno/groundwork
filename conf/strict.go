@@ -33,7 +33,7 @@ func strictProblems(s *settings, sch *schema) []Problem {
 			known = append(known, f.env)
 		}
 		if f.secret {
-			fileKey := f.env + "_FILE"
+			fileKey := fileVar(f.env)
 			if _, ok := knownSet[fileKey]; !ok {
 				knownSet[fileKey] = struct{}{}
 				known = append(known, fileKey)
