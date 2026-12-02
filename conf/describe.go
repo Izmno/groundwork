@@ -21,7 +21,8 @@ type Field struct {
 	// Names of flattened anonymous structs are omitted. A named struct marked
 	// inline keeps its Go path and drops only the environment segment.
 	Path string
-	// Type is the Go type, such as "time.Duration" or "*url.URL".
+	// Type is the name an operator should read, such as "duration (e.g. 300ms)",
+	// "url", or "list of string separated by \",\"". It is not the Go type.
 	Type string
 	// Default is the raw default tag. It is meaningful when HasDefault is set,
 	// including when the tag itself is empty.
@@ -69,7 +70,8 @@ type Binding struct {
 }
 
 // Describe lists the leaf fields of T. T must be a struct.
-// Pass Prefix and WithDecoder when they change names or which types are leaves.
+// Pass Prefix and WithDecoder when they change names, which types are leaves,
+// or the name shown in Field.Type. Field.Type is written for an operator.
 func Describe[T any](opts ...Option) ([]Field, error) {
 	typ := reflect.TypeOf((*T)(nil)).Elem()
 	if typ.Kind() != reflect.Struct {
@@ -104,7 +106,7 @@ func Inspect(v any, opts ...Option) ([]Binding, error) {
 		binding := Binding{
 			Env:    f.env,
 			Path:   f.path,
-			Type:   f.typ.String(),
+			Type:   f.display,
 			Source: sourceOf(s, dec, f, cur, ok),
 			Secret: f.secret,
 		}
@@ -247,7 +249,7 @@ func fieldsOf(sch *schema) []Field {
 		out = append(out, Field{
 			Env:         f.env,
 			Path:        f.path,
-			Type:        f.typ.String(),
+			Type:        f.display,
 			Default:     f.def,
 			HasDefault:  f.hasDef,
 			Required:    f.required,

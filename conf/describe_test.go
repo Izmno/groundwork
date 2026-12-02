@@ -2,6 +2,7 @@ package conf_test
 
 import (
 	"log/slog"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -91,7 +92,7 @@ func TestMarkdownAndDotEnv(t *testing.T) {
 		"APP_PORT=8080",
 		"",
 		"# Optional wait",
-		"# type: time.Duration",
+		"# type: duration (e.g. 300ms)",
 		"# APP_WAIT=",
 		"",
 		"# type: string required",
@@ -160,15 +161,15 @@ func TestDotEnvOptionalNonStringLoads(t *testing.T) {
 	}
 	want := strings.Join([]string{
 		"# Log verbosity",
-		"# type: slog.Level",
+		"# type: log level (DEBUG, INFO, WARN, ERROR, or an integer)",
 		"# X_LEVEL=",
 		"",
 		"# Startup wait",
-		"# type: time.Duration",
+		"# type: duration (e.g. 300ms)",
 		"# X_WAIT=",
 		"",
 		"# Drain grace",
-		"# type: time.Duration secret",
+		"# type: duration (e.g. 300ms) secret",
 		"# X_GRACE=",
 		"",
 		"# HTTP port",
@@ -229,4 +230,114 @@ func TestDescribeZeroValueLevel(t *testing.T) {
 	if !strings.Contains(text, `["a", "b"]`) {
 		t.Fatal(text)
 	}
+}
+
+func TestBuiltinTypeNames(t *testing.T) {
+	t.Parallel()
+	type label string
+	type delay time.Duration
+	type config struct {
+		S      string
+		Label  label
+		Delay  delay
+		B      bool
+		I      int
+		I8     int8
+		I64    int64
+		U      uint
+		U16    uint16
+		UP     uintptr
+		F      float64
+		F32    float32
+		D      time.Duration
+		DP     *time.Duration
+		T      time.Time
+		URL    url.URL
+		UPtr   *url.URL
+		Level  slog.Level
+		SS     []string
+		IS     []int `sep:";"`
+		Dur    []time.Duration
+		M      map[string]int
+		MI     map[int]string `kv:"="`
+		Both   map[string]int `sep:";" kv:"="`
+		MS     map[string][]string
+		P      *int
+		PS     *string
+		PSList *[]string
+		Text   texty
+		Color  color
+		Ch     chan int
+	}
+	got := describeTypes[config](t, conf.WithDecoder[color](func(string) (color, error) {
+		return "", nil
+	}))
+	// A defined duration is not time.Duration. conf parses it as an integer,
+	// so the docs must not call it a duration.
+	want := map[string]string{
+		"S":      "string",
+		"Label":  "string",
+		"Delay":  "int64",
+		"B":      "bool",
+		"I":      "int",
+		"I8":     "int8",
+		"I64":    "int64",
+		"U":      "uint",
+		"U16":    "uint16",
+		"UP":     "uintptr",
+		"F":      "float64",
+		"F32":    "float32",
+		"D":      "duration (e.g. 300ms)",
+		"DP":     "duration (e.g. 300ms)",
+		"T":      "time (RFC3339)",
+		"URL":    "url",
+		"UPtr":   "url",
+		"Level":  "log level (DEBUG, INFO, WARN, ERROR, or an integer)",
+		"SS":     `list of string separated by ","`,
+		"IS":     `list of int separated by ";"`,
+		"Dur":    `list of duration (e.g. 300ms) separated by ","`,
+		"M":      `map of string to int separated by "," and ":"`,
+		"MI":     `map of int to string separated by "," and "="`,
+		"Both":   `map of string to int separated by ";" and "="`,
+		"MS":     `map of string to list of string separated by "," and ":"`,
+		"P":      "int",
+		"PS":     "string",
+		"PSList": `list of string separated by ","`,
+		"Text":   "text",
+		"Color":  "text",
+		"Ch":     "chan int",
+	}
+	for path, name := range want {
+		if got[path] != name {
+			t.Errorf("%s type = %q, want %q", path, got[path], name)
+		}
+	}
+	if len(got) != len(want) {
+		t.Fatalf("fields = %#v", got)
+	}
+
+	bindings, err := conf.Inspect(config{}, conf.WithDecoder[color](func(string) (color, error) {
+		return "", nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range bindings {
+		if b.Type != want[b.Path] {
+			t.Errorf("Inspect %s type = %q, want %q", b.Path, b.Type, want[b.Path])
+		}
+	}
+}
+
+func describeTypes[T any](t *testing.T, opts ...conf.Option) map[string]string {
+	t.Helper()
+	fields, err := conf.Describe[T](opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := make(map[string]string, len(fields))
+	for _, f := range fields {
+		out[f.Path] = f.Type
+	}
+	return out
 }
