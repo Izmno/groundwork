@@ -35,6 +35,25 @@ func TestSetAllocatesPointers(t *testing.T) {
 	}
 }
 
+func TestEnsureAllocatesWithoutSetting(t *testing.T) {
+	t.Parallel()
+	o := &outer{Name: "kept"}
+	root := reflect.ValueOf(o).Elem()
+	if err := Ensure(root, []int{1, 0}); err != nil {
+		t.Fatal(err)
+	}
+	if o.Child == nil || o.Child.Port != 0 || o.Name != "kept" {
+		t.Fatalf("%#v", o)
+	}
+	o.Child.Port = 7
+	if err := Ensure(root, []int{1, 0}); err != nil {
+		t.Fatal(err)
+	}
+	if o.Child.Port != 7 {
+		t.Fatalf("ensure replaced the leaf: %d", o.Child.Port)
+	}
+}
+
 func TestLookupNilPointer(t *testing.T) {
 	t.Parallel()
 	o := &outer{}
