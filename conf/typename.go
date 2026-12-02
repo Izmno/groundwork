@@ -3,16 +3,35 @@ package conf
 import (
 	"reflect"
 	"strconv"
+	"strings"
+
+	"github.com/Izmno/groundwork/internal/walk"
 )
+
+// TypeNamer is implemented by a field type that wants a readable name in
+// Describe, Markdown, and DotEnv. ConfType returns a short hint an operator
+// can follow, such as "HH:MM" or "json|text".
+//
+// The method may have a value or pointer receiver. ConfType is called on the
+// zero value, so it must not depend on a decoded value. An empty or
+// all-whitespace result is ignored and conf uses its built-in name. Pointers
+// are not part of the name: *T uses T's hint. A hint on a list or a map
+// replaces the whole name, including the separator note.
+type TypeNamer interface {
+	ConfType() string
+}
+
+var typeNamerType = reflect.TypeOf((*TypeNamer)(nil)).Elem()
 
 // typeName is the operator-facing name of t.
 // sep and kv are the separators conf uses when it parses a slice or a map.
 // They are mentioned only for the outer container, which is the one the
 // field tags apply to.
 //
-// A custom decoder or a TextUnmarshaler is "text": the whole value is one
-// string, and the type owns the format. Built-in types are named for a
-// person reading CONFIG.md, not with the Go type string.
+// TypeNamer wins when ConfType returns text. Otherwise a custom decoder or a
+// TextUnmarshaler is "text": the whole value is one string, and the type owns
+// the format. Built-in types are named for a person reading CONFIG.md, not
+// with the Go type string.
 func typeName(t reflect.Type, sep, kv string, decoders map[reflect.Type]decoderFunc) string {
 	return formatType(t, sep, kv, decoders, true)
 }
@@ -21,12 +40,18 @@ func formatType(t reflect.Type, sep, kv string, decoders map[reflect.Type]decode
 	if t == nil {
 		return "unknown"
 	}
+	if name, ok := confTypeOf(t); ok {
+		return name
+	}
 	orig := t
 	if decoderRegistered(decoders, t) {
 		return "text"
 	}
 	for t.Kind() == reflect.Pointer {
 		t = t.Elem()
+		if name, ok := confTypeOf(t); ok {
+			return name
+		}
 		if decoderRegistered(decoders, t) {
 			return "text"
 		}
@@ -49,6 +74,58 @@ func formatType(t reflect.Type, sep, kv string, decoders map[reflect.Type]decode
 			return "text"
 		}
 		return t.String()
+	}
+}
+
+// confTypeOf returns the hint from ConfType when t implements TypeNamer.
+// A pointer receiver is called on a non-nil pointer to the zero value.
+func confTypeOf(t reflect.Type) (string, bool) {
+	if t == nil || t.Kind() == reflect.Interface || !walk.Implements(t, typeNamerType) {
+		return "", false
+	}
+	v := confTypeValue(t)
+	if !v.IsValid() {
+		return "", false
+	}
+	m := v.MethodByName("ConfType")
+	if !m.IsValid() {
+		return "", false
+	}
+	out := m.Call(nil)
+	if len(out) != 1 || out[0].Kind() != reflect.String {
+		return "", false
+	}
+	s := strings.Join(strings.Fields(out[0].String()), " ")
+	if s == "" {
+		return "", false
+	}
+	return s, true
+}
+
+func confTypeValue(t reflect.Type) reflect.Value {
+	if t.Kind() == reflect.Pointer {
+		p := reflect.New(t.Elem())
+		fillNilPointers(p.Elem())
+		return p
+	}
+	if t.Implements(typeNamerType) {
+		return reflect.Zero(t)
+	}
+	p := reflect.New(t)
+	fillNilPointers(p.Elem())
+	return p
+}
+
+// fillNilPointers allocates nil pointers so a pointer receiver is not nil.
+func fillNilPointers(v reflect.Value) {
+	for v.IsValid() && v.Kind() == reflect.Pointer {
+		if v.IsNil() {
+			if !v.CanSet() {
+				return
+			}
+			v.Set(reflect.New(v.Type().Elem()))
+		}
+		v = v.Elem()
 	}
 }
 

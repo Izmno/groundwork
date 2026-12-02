@@ -329,6 +329,98 @@ func TestBuiltinTypeNames(t *testing.T) {
 	}
 }
 
+type timeOfDay struct{}
+
+func (timeOfDay) ConfType() string { return "HH:MM" }
+
+func (timeOfDay) UnmarshalText([]byte) error { return nil }
+
+type exportMode string
+
+func (exportMode) ConfType() string { return "json|text" }
+
+type hintedPort int
+
+func (*hintedPort) ConfType() string { return "port" }
+
+type blankHint string
+
+func (blankHint) ConfType() string { return " \n\t " }
+
+type spacedHint string
+
+func (spacedHint) ConfType() string { return " json | text \n" }
+
+type hostList []string
+
+func (hostList) ConfType() string { return "host list" }
+
+type hintEmbed struct{}
+
+func (hintEmbed) ConfType() string { return "embedded hint" }
+
+type hintHost struct{ hintEmbed }
+
+func (*hintHost) UnmarshalText([]byte) error { return nil }
+
+type painted string
+
+func (painted) ConfType() string { return "red|blue" }
+
+func TestConfTypeName(t *testing.T) {
+	t.Parallel()
+	type config struct {
+		Open    timeOfDay
+		OpenPtr *timeOfDay
+		Mode    exportMode
+		Modes   []exportMode
+		ByMode  map[exportMode]int
+		Port    hintedPort
+		PortPtr *hintedPort
+		Blank   blankHint
+		Spaced  spacedHint
+		Hosts   hostList
+		When    hintHost
+		Color   painted
+	}
+	got := describeTypes[config](t, conf.WithDecoder[painted](func(string) (painted, error) {
+		return "", nil
+	}))
+	want := map[string]string{
+		"Open":    "HH:MM",
+		"OpenPtr": "HH:MM",
+		"Mode":    "json|text",
+		"Modes":   `list of json|text separated by ","`,
+		"ByMode":  `map of json|text to int separated by "," and ":"`,
+		"Port":    "port",
+		"PortPtr": "port",
+		"Blank":   "string",
+		"Spaced":  "json | text",
+		"Hosts":   "host list",
+		"When":    "embedded hint",
+		"Color":   "red|blue",
+	}
+	for path, name := range want {
+		if got[path] != name {
+			t.Errorf("%s type = %q, want %q", path, got[path], name)
+		}
+	}
+	if len(got) != len(want) {
+		t.Fatalf("fields = %#v", got)
+	}
+
+	md, err := conf.Markdown[config]()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(md, "`json\\|text`") || !strings.Contains(md, "`red\\|blue`") {
+		t.Fatalf("markdown did not escape type hints:\n%s", md)
+	}
+	if strings.Contains(md, "exportMode") || strings.Contains(md, "timeOfDay") || strings.Contains(md, "hintHost") {
+		t.Fatalf("markdown kept a Go type name:\n%s", md)
+	}
+}
+
 func describeTypes[T any](t *testing.T, opts ...conf.Option) map[string]string {
 	t.Helper()
 	fields, err := conf.Describe[T](opts...)
