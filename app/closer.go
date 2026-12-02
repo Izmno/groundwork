@@ -30,6 +30,25 @@ func FromContextCloser(name string, fn func(context.Context) error) Service {
 	return &contextCloser{name: name, fn: fn}
 }
 
+// FromCloseFunc adapts a close function that returns nothing.
+// Start checks that fn is non-nil. Stop calls fn. A method value of shape
+// Close() can be passed as fn:
+//
+//	a.Add(app.FromCloseFunc("broker", conn.Close))
+//
+// fn does not receive the stop context, so it cannot observe the deadline.
+// A call that blocks past the deadline is timed out and then abandoned
+// ([ErrStopAbandoned]), like any other Stop. Use [FromContextCloser] when
+// the close can return early.
+//
+// An empty name is reported as "closer".
+func FromCloseFunc(name string, fn func()) Service {
+	if name == "" {
+		name = "closer"
+	}
+	return &funcCloser{name: name, fn: fn}
+}
+
 type contextCloser struct {
 	name string
 	fn   func(context.Context) error
@@ -49,4 +68,26 @@ func (c *contextCloser) Stop(ctx context.Context) error {
 		return errors.New("nil closer")
 	}
 	return c.fn(ctx)
+}
+
+type funcCloser struct {
+	name string
+	fn   func()
+}
+
+func (c *funcCloser) Name() string { return c.name }
+
+func (c *funcCloser) Start(context.Context) error {
+	if c.fn == nil {
+		return errors.New("nil closer")
+	}
+	return nil
+}
+
+func (c *funcCloser) Stop(context.Context) error {
+	if c.fn == nil {
+		return errors.New("nil closer")
+	}
+	c.fn()
+	return nil
 }

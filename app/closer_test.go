@@ -195,6 +195,115 @@ func TestFromContextCloserBlockedPastStopDeadline(t *testing.T) {
 	}
 
 	errc := startAndCancel(t, slog.New(logs), timeout, worker, producer)
+	requireAbandonedClose(t, entered, &running, errc, workerStopped, logs)
+}
+
+func TestFromCloseFuncClosesOnStop(t *testing.T) {
+	t.Parallel()
+	pool := &closeCounter{}
+	order := &book{}
+	err := awaitRun(t, startAndCancel(t, quiet(), time.Second,
+		&stopGate{name: "worker", stop: func(context.Context) error {
+			order.add("worker")
+			return nil
+		}},
+		FromCloseFunc("pool", func() {
+			pool.Close()
+			order.add("pool")
+		}),
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pool.n != 1 {
+		t.Fatalf("Close called %d times", pool.n)
+	}
+	if got := order.list(); len(got) != 2 || got[0] != "pool" || got[1] != "worker" {
+		t.Fatalf("stop order %v, want pool then worker", got)
+	}
+}
+
+func TestFromCloseFuncDoesNotCloseOnStart(t *testing.T) {
+	t.Parallel()
+	pool := &closeCounter{}
+	svc := FromCloseFunc("pool", pool.Close)
+	if err := svc.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if pool.n != 0 {
+		t.Fatalf("Start called Close %d times", pool.n)
+	}
+	if err := svc.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if pool.n != 1 {
+		t.Fatalf("Stop called Close %d times", pool.n)
+	}
+}
+
+func TestFromCloseFuncRejectsNil(t *testing.T) {
+	t.Parallel()
+	svc := FromCloseFunc("pool", nil)
+	if err := svc.Start(context.Background()); err == nil || err.Error() != "nil closer" {
+		t.Fatalf("Start error = %v", err)
+	}
+	if err := svc.Stop(context.Background()); err == nil || err.Error() != "nil closer" {
+		t.Fatalf("Stop error = %v", err)
+	}
+	err := New(WithoutSignals(), WithLogger(quiet()), WithService(svc)).Run(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "nil closer") {
+		t.Fatalf("Run error = %v", err)
+	}
+}
+
+func TestFromCloseFuncName(t *testing.T) {
+	t.Parallel()
+	if got := serviceName(FromCloseFunc("", func() {})); got != "closer" {
+		t.Fatalf("empty name %q", got)
+	}
+	if got := serviceName(FromCloseFunc("pool", func() {})); got != "pool" {
+		t.Fatalf("name %q", got)
+	}
+}
+
+// TestFromCloseFuncBlockedPastStopDeadline is a Close that returns nothing
+// and blocks past the stop deadline. It cannot see the deadline. Run still
+// abandons it, and the call is still blocked.
+func TestFromCloseFuncBlockedPastStopDeadline(t *testing.T) {
+	t.Parallel()
+	const timeout = 200 * time.Millisecond
+	logs := &msgLog{}
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+
+	entered := make(chan struct{})
+	var running atomic.Bool
+	pool := FromCloseFunc("pool", func() {
+		running.Store(true)
+		close(entered)
+		<-release
+		running.Store(false)
+	})
+	workerStopped := make(chan struct{})
+	worker := &stopGate{
+		name: "worker",
+		stop: func(context.Context) error {
+			close(workerStopped)
+			return nil
+		},
+	}
+
+	errc := startAndCancel(t, slog.New(logs), timeout, worker, pool)
+	requireAbandonedClose(t, entered, &running, errc, workerStopped, logs)
+}
+
+type closeCounter struct{ n int }
+
+func (c *closeCounter) Close() { c.n++ }
+
+func requireAbandonedClose(t *testing.T, entered <-chan struct{}, running *atomic.Bool, errc <-chan error, workerStopped <-chan struct{}, logs *msgLog) {
+	t.Helper()
 	select {
 	case <-entered:
 	case err := <-errc:

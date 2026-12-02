@@ -108,7 +108,8 @@ func RunFunc(name string, fn func(context.Context) error) Service {
 //
 // FromCloser always calls Close() error. A close that should see the stop
 // deadline is [FromContextCloser], including a Shutdown(context.Context) error
-// or Close(context.Context) error method.
+// or Close(context.Context) error method. A Close that returns nothing is
+// [FromCloseFunc].
 func FromCloser(name string, c io.Closer) Service {
 	if name == "" {
 		name = serviceName(c)
