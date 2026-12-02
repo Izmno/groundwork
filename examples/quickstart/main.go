@@ -16,7 +16,7 @@ type config struct {
 	HTTP struct {
 		Addr string `default:":8080" desc:"Listen address"`
 	}
-	Token string `conf:"secret" desc:"API token, or set TOKEN_FILE"`
+	Token string `conf:"secret" desc:"API token"`
 }
 
 func main() {

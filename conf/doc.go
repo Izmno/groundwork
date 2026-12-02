@@ -91,6 +91,17 @@
 // zero value is INFO. Level names are case-insensitive and a plain integer is
 // accepted.
 //
+// Describe, Markdown, and DotEnv name those types for an operator.
+// time.Duration is "duration (e.g. 300ms)", time.Time is "time (RFC3339)",
+// url.URL is "url", and slog.Level is "log level (DEBUG, INFO, WARN, ERROR,
+// or an integer)". A slice is "list of ...", a map is "map of ... to ...",
+// and the separator from sep or kv is part of the name. A pointer is named
+// after the value it points at. A TextUnmarshaler or a WithDecoder type is
+// "text" unless it implements [TypeNamer]. ConfType returns the hint to show,
+// such as "HH:MM" or "json|text". An empty hint is ignored. ConfType is
+// called on the zero value, and a hint on a list or a map replaces the whole
+// name.
+//
 // Slices and maps are comma-separated (a,b and k:v). There is no escape
 // syntax; change sep or kv when a value must contain the default separator.
 // The sep and kv tags accept any string except empty.
@@ -113,6 +124,12 @@
 // one came from (env, file, default, code, or unset). Both use the same names
 // as Load. Pass the same options, including FromMap, or Explain will look at
 // the process environment instead of the map you loaded from.
+//
+// Markdown and DotEnv render that schema as a table and as a .env.example
+// file. For a secret they name the NAME_FILE alternative. NAME_FILE is a
+// path. Trailing newlines are removed from the file. When both are set, NAME
+// wins, even if NAME is empty. DotEnv leaves NAME_FILE commented out, because
+// an empty path is a file error.
 //
 // Strict reports variables that start with the prefix but match no field, which
 // catches typos. Without a prefix, strict mode is only safe with FromMap,

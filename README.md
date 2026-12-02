@@ -65,7 +65,7 @@ Names are the prefix plus one segment per struct level, joined with `_` and uppe
 
 `false`, `0`, and `""` are present when the variable is set, so they satisfy `required`. `notempty` is a separate check on the loaded value. An unset field is empty unless a default or a value set in code filled it. A non-empty default satisfies `notempty` and still does not satisfy `required`. A string of spaces is not empty. For a secret, the variable wins over `NAME_FILE` even when it is empty. A file that is empty after trailing newlines are removed fails `notempty`, and that problem does not include the value. Values you set in code before `LoadInto` survive, because defaults only fill zeros. `ApplyDefaults` fills those same defaults without reading the environment, and does not enforce `required` or `notempty`.
 
-Supported types: basic kinds, `time.Duration`, `time.Time` (RFC3339), `url.URL`, `slog.Level`, slices, maps, pointers, `encoding.TextUnmarshaler`, and decoders registered with `WithDecoder`.
+Supported types: basic kinds, `time.Duration`, `time.Time` (RFC3339), `url.URL`, `slog.Level`, slices, maps, pointers, `encoding.TextUnmarshaler`, and decoders registered with `WithDecoder`. A type can implement `ConfType() string` to choose the name shown in generated docs, for example `HH:MM` or `json|text`.
 
 `Load` gathers every problem and returns one error:
 
@@ -75,7 +75,7 @@ conf: 2 problems
   - ORDERS_DB_URL (DB.URL): required variable is not set
 ```
 
-Tests pass `conf.FromMap` so they do not touch the process environment and can run in parallel. `conf.Strict()` reports variables under the prefix that match no field. `Describe`, `Explain`, `Markdown`, and `DotEnv` use the same names as `Load`. `Markdown` and `DotEnv` list `notempty` next to `required` and `secret`.
+Tests pass `conf.FromMap` so they do not touch the process environment and can run in parallel. `conf.Strict()` reports variables under the prefix that match no field. `Describe`, `Explain`, `Markdown`, and `DotEnv` use the same names as `Load`. `Markdown` and `DotEnv` list `notempty` next to `required` and `secret`, and for a secret they also name `NAME_FILE`. Type names are written for operators (`duration (e.g. 300ms)`, `list of string separated by ","`) rather than as Go types.
 
 ## app
 
