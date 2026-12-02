@@ -65,7 +65,7 @@ Names are the prefix plus one segment per struct level, joined with `_` and uppe
 
 `false`, `0`, and `""` are present when the variable is set, so they satisfy `required`. `notempty` is a separate check on the loaded value. An unset field is empty unless a default or a value set in code filled it. A non-empty default satisfies `notempty` and still does not satisfy `required`. A string of spaces is not empty. For a secret, the variable wins over `NAME_FILE` even when it is empty. A file that is empty after trailing newlines are removed fails `notempty`, and that problem does not include the value. Values you set in code before `LoadInto` survive, because defaults only fill zeros. `ApplyDefaults` fills those same defaults without reading the environment, and does not enforce `required` or `notempty`.
 
-Supported types: basic kinds, `time.Duration`, `time.Time` (RFC3339), `url.URL`, `slog.Level`, slices, maps, pointers, `encoding.TextUnmarshaler`, and decoders registered with `WithDecoder`.
+Supported types: basic kinds, `time.Duration`, `time.Time` (RFC3339), `url.URL`, `slog.Level`, slices, maps, pointers, `encoding.TextUnmarshaler`, and decoders registered with `WithDecoder`. A type can implement `ConfType() string` to choose the name shown in generated docs, for example `HH:MM` or `json|text`.
 
 `Load` gathers every problem and returns one error:
 
@@ -75,11 +75,25 @@ conf: 2 problems
   - ORDERS_DB_URL (DB.URL): required variable is not set
 ```
 
-Tests pass `conf.FromMap` so they do not touch the process environment and can run in parallel. `conf.Strict()` reports variables under the prefix that match no field. `Describe`, `Explain`, `Markdown`, and `DotEnv` use the same names as `Load`. `Markdown` and `DotEnv` list `notempty` next to `required` and `secret`.
+Tests pass `conf.FromMap` so they do not touch the process environment and can run in parallel. `conf.Strict()` reports variables under the prefix that match no field. `Describe`, `Explain`, `Markdown`, and `DotEnv` use the same names as `Load`. `Markdown` and `DotEnv` list `notempty` next to `required` and `secret`, and for a secret they also name `NAME_FILE`. Type names are written for operators (`duration (e.g. 300ms)`, `list of string separated by ","`) rather than as Go types.
 
 ## app
 
-A `Service` starts and, later, stops. `Start` returns when the service is ready; its work continues on its own goroutines. `Stop` returns when it has drained. `RunFunc` adapts a function that blocks until its context is canceled. `FromCloser` adapts an `io.Closer`.
+A `Service` starts and, later, stops. `Start` returns when the service is ready; its work continues on its own goroutines. `Stop` returns when it has drained. `RunFunc` adapts a function that blocks until its context is canceled. `FromCloser` adapts an `io.Closer` and calls `Close() error` with no context. `FromContextCloser` passes the stop context, so the close can return when that deadline passes. `FromCloseFunc` adapts a `Close` that returns nothing. A `Shutdown(context.Context) error` or `Close(context.Context) error` method is passed to `FromContextCloser`.
+
+A connection whose `Close` returns nothing, and a producer that flushes until the stop deadline:
+
+```go
+a.Add(app.FromCloseFunc("broker", conn.Close))
+a.Add(app.FromContextCloser("producer", func(ctx context.Context) error {
+    select {
+    case <-acks:
+        return nil
+    case <-ctx.Done():
+        return ctx.Err()
+    }
+}))
+```
 
 `WithStartTimeout` limits how long each `Start` and startup hook may take. The context passed to `Start` ends with that deadline, so a goroutine that should keep running derives its own with `context.WithoutCancel`. `RunFunc` already does. A `Start` that misses the deadline and later returns nil is stopped.
 

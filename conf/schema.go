@@ -33,6 +33,7 @@ type leaf struct {
 	path     string
 	index    []int
 	typ      reflect.Type
+	display  string
 	def      string
 	hasDef   bool
 	required bool
@@ -232,6 +233,7 @@ func (b *builder) addLeaf(sf reflect.StructField, index []int, path, envName str
 		path:     path,
 		index:    index,
 		typ:      sf.Type,
+		display:  typeName(sf.Type, sep, kv, b.opt.decoders),
 		def:      def,
 		hasDef:   hasDef,
 		required: flags.required,
