@@ -79,7 +79,21 @@ Tests pass `conf.FromMap` so they do not touch the process environment and can r
 
 ## app
 
-A `Service` starts and, later, stops. `Start` returns when the service is ready; its work continues on its own goroutines. `Stop` returns when it has drained. `RunFunc` adapts a function that blocks until its context is canceled. `FromCloser` adapts an `io.Closer`.
+A `Service` starts and, later, stops. `Start` returns when the service is ready; its work continues on its own goroutines. `Stop` returns when it has drained. `RunFunc` adapts a function that blocks until its context is canceled. `FromCloser` adapts an `io.Closer` and calls `Close() error` with no context. `FromContextCloser` passes the stop context, so the close can return when that deadline passes. `FromCloseFunc` adapts a `Close` that returns nothing. A `Shutdown(context.Context) error` or `Close(context.Context) error` method is passed to `FromContextCloser`.
+
+A connection whose `Close` returns nothing, and a producer that flushes until the stop deadline:
+
+```go
+a.Add(app.FromCloseFunc("broker", conn.Close))
+a.Add(app.FromContextCloser("producer", func(ctx context.Context) error {
+    select {
+    case <-acks:
+        return nil
+    case <-ctx.Done():
+        return ctx.Err()
+    }
+}))
+```
 
 `WithStartTimeout` limits how long each `Start` and startup hook may take. The context passed to `Start` ends with that deadline, so a goroutine that should keep running derives its own with `context.WithoutCancel`. `RunFunc` already does. A `Start` that misses the deadline and later returns nil is stopped.
 
