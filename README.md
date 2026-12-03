@@ -95,6 +95,27 @@ a.Add(app.FromContextCloser("producer", func(ctx context.Context) error {
 }))
 ```
 
+`Dependency` opens a client in `Start` and closes it in `Stop`. Register it before the services that use the client, so it is open when they start. `open` and `ping` see the context passed to `Start`, so a start timeout and a canceled startup apply to the dial and the first check. `close` sees the context passed to `Stop`, including that service's deadline. `Get` returns the client after `Start` has succeeded. It returns `ErrNotOpen` before that, and again once `Stop` is closing the client. `Ping` is that same check as a `func(context.Context) error`, with the deadline the caller passes, which is what a readiness handler calls.
+
+```go
+db := app.Dependency("db",
+    func(ctx context.Context) (*sql.DB, error) {
+        return sql.Open("postgres", dsn)
+    },
+    func(ctx context.Context, client *sql.DB) error {
+        return client.PingContext(ctx)
+    },
+    func(_ context.Context, client *sql.DB) error {
+        return client.Close()
+    },
+)
+a.Add(db)
+
+client, err := db.Get()
+```
+
+`sql.Open` does not dial. A constructor that does, and takes a context, belongs in `open` so the start deadline covers it. A nil `ping` means the opened client is ready. A nil `close` means nothing is released. `Dependency` does not retry a failed dial. `open` and `ping` run inside `Start`, which is where a retry sees the start context.
+
 `WithStartTimeout` limits how long each `Start` and startup hook may take. The context passed to `Start` ends with that deadline, so a goroutine that should keep running derives its own with `context.WithoutCancel`. `RunFunc` already does. A `Start` that misses the deadline and later returns nil is stopped.
 
 Services start in registration order and stop in reverse. A start error stops the sequence and stops what already started. A stop error does not skip the rest. Each service gets its own stop deadline (15s by default, or `StopTimeout()` on the service), so one slow `Stop` cannot use up the others.
