@@ -20,7 +20,10 @@ import (
 // dispatches to the outer method, and the embedded value is checked as well.
 //
 // Validate may return an *Error to contribute several problems, each with its
-// own variable name. Any other error becomes one problem on the value's path.
+// own variable name. Those problems are copied as they are. An errors.Join is
+// one problem per joined error, on this value's path. A wrapper around an
+// *Error or a join is opened so the pieces stay separate. Any other error
+// becomes one problem on the value's path.
 type Validator interface {
 	Validate() error
 }

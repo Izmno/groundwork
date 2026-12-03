@@ -2,7 +2,6 @@ package conf
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"os"
 	"reflect"
@@ -167,6 +166,61 @@ func apply(root reflect.Value, sch *schema, s *settings, useEnv bool) []Problem 
 	return ps
 }
 
+func validateGroups(root reflect.Value, groups []group) []Problem {
+	var ps []Problem
+	for _, g := range groups {
+		err := callValidate(groupValue(root, g))
+		ps = append(ps, problemsForValidate(err, g)...)
+	}
+	return ps
+}
+
+func groupValue(root reflect.Value, g group) reflect.Value {
+	if g.root {
+		return root
+	}
+	v, ok := walk.Lookup(root, g.index)
+	if !ok {
+		return reflect.Value{}
+	}
+	return v
+}
+
+func callValidate(v reflect.Value) error {
+	if !v.IsValid() {
+		return nil
+	}
+	if v.Kind() == reflect.Pointer {
+		if v.IsNil() {
+			return nil
+		}
+		if ok, err := invokeValidator(v); ok {
+			return err
+		}
+		v = v.Elem()
+	}
+	if ok, err := invokeValidator(v); ok {
+		return err
+	}
+	if v.CanAddr() {
+		if ok, err := invokeValidator(v.Addr()); ok {
+			return err
+		}
+	}
+	return nil
+}
+
+func invokeValidator(v reflect.Value) (bool, error) {
+	if !v.IsValid() || !v.CanInterface() {
+		return false, nil
+	}
+	val, ok := v.Interface().(Validator)
+	if !ok {
+		return false, nil
+	}
+	return true, val.Validate()
+}
+
 // notEmptyProblems reports fields whose resolved value is empty.
 // An unset field is empty unless a default or a value set in code filled it.
 // Nil slices and maps are empty, as are length zero. Pointers are followed.
@@ -302,72 +356,4 @@ func fileProblem(f *leaf, err error) Problem {
 		Msg:    err.Error(),
 		Err:    err,
 	}
-}
-
-func validateGroups(root reflect.Value, groups []group) []Problem {
-	var ps []Problem
-	for _, g := range groups {
-		var v reflect.Value
-		if g.root {
-			v = root
-		} else {
-			fv, ok := walk.Lookup(root, g.index)
-			if !ok {
-				continue
-			}
-			v = fv
-		}
-		err := callValidate(v)
-		if err == nil {
-			continue
-		}
-		var ce *Error
-		if errors.As(err, &ce) {
-			ps = append(ps, ce.Problems...)
-			continue
-		}
-		ps = append(ps, Problem{
-			Op:   OpValidate,
-			Env:  g.env,
-			Path: g.path,
-			Msg:  err.Error(),
-			Err:  err,
-		})
-	}
-	return ps
-}
-
-func callValidate(v reflect.Value) error {
-	if !v.IsValid() {
-		return nil
-	}
-	if v.Kind() == reflect.Pointer {
-		if v.IsNil() {
-			return nil
-		}
-		if ok, err := invokeValidator(v); ok {
-			return err
-		}
-		v = v.Elem()
-	}
-	if ok, err := invokeValidator(v); ok {
-		return err
-	}
-	if v.CanAddr() {
-		if ok, err := invokeValidator(v.Addr()); ok {
-			return err
-		}
-	}
-	return nil
-}
-
-func invokeValidator(v reflect.Value) (bool, error) {
-	if !v.IsValid() || !v.CanInterface() {
-		return false, nil
-	}
-	val, ok := v.Interface().(Validator)
-	if !ok {
-		return false, nil
-	}
-	return true, val.Validate()
 }
