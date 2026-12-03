@@ -17,7 +17,12 @@ func TestCancelDuringDrainAfterFailure(t *testing.T) {
 	logs := &memLog{}
 	a := New(WithoutSignals(), WithLogger(slog.New(logs)), WithDrainDelay(3*time.Second))
 	a.Add(&gate{name: "db", book: b})
+	// Hold the failure until the app is running. If Fail is observed during
+	// startup, the drain delay is skipped and StateDraining is only a
+	// momentary step on the way to StateStopped.
+	release := make(chan struct{})
 	a.Add(RunFunc("fails", func(context.Context) error {
+		<-release
 		return errors.New("boom")
 	}))
 
@@ -25,8 +30,12 @@ func TestCancelDuringDrainAfterFailure(t *testing.T) {
 	defer cancel()
 	errc := make(chan error, 1)
 	go func() { errc <- a.Run(ctx) }()
+	waitFor(t, a, StateRunning)
+	close(release)
 	waitFor(t, a, StateDraining)
-	time.Sleep(50 * time.Millisecond)
+	if slices.Contains(b.list(), "stop db") {
+		t.Fatalf("stopped before the drain could be canceled: %#v", b.list())
+	}
 	canceled := time.Now()
 	cancel()
 
@@ -60,14 +69,24 @@ func TestSignalDuringDrainAfterFailure(t *testing.T) {
 	hooks := newSigHook(a)
 	a.Add(&gate{name: "admin", book: b})
 	a.Add(&gate{name: "http", book: b})
+	// Hold the failure until the app is running. A RunFunc that returns
+	// immediately can lose the race with StateRunning: startup then skips
+	// the drain, and a poll of State() sees StateStopped.
+	release := make(chan struct{})
 	a.Add(RunFunc("fails", func(context.Context) error {
+		<-release
 		return errors.New("boom")
 	}))
 
 	errc := make(chan error, 1)
 	go func() { errc <- a.Run(context.Background()) }()
 	sig := hooks.wait(t)
+	waitFor(t, a, StateRunning)
+	close(release)
 	waitFor(t, a, StateDraining)
+	if slices.Contains(b.list(), "stop http") || slices.Contains(b.list(), "stop admin") {
+		t.Fatalf("stopped before the signal: %#v", b.list())
+	}
 	sig <- syscall.SIGTERM
 
 	select {
