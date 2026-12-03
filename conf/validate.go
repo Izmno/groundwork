@@ -1,5 +1,11 @@
 package conf
 
+import (
+	"fmt"
+	"sort"
+	"strings"
+)
+
 // maxValidateUnwrap bounds how far a Validate error is unwrapped.
 // A cycle, or a chain longer than this, is reported as one problem.
 const maxValidateUnwrap = 64
@@ -25,10 +31,31 @@ func flattenValidate(err error, g group, depth int) []Problem {
 	if parts, ok := unwrapJoined(err); ok {
 		return flattenJoined(parts, err, g, depth)
 	}
+	if ps, ok := splitFieldJoin(err, g, depth); ok {
+		return ps
+	}
 	if inner := unwrapSingle(err); inner != nil && validateSplits(inner, depth+1) {
 		return flattenValidate(inner, g, depth+1)
 	}
 	return []Problem{oneValidateProblem(err, g)}
+}
+
+// splitFieldJoin reports each element of a join wrapped by FieldError, and
+// keeps the field name on every element.
+func splitFieldJoin(err error, g group, depth int) ([]Problem, bool) {
+	fe, ok := err.(*fieldError) //nolint:errorlint // exact FieldError, so the field is not lost in a join
+	if !ok || fe == nil {
+		return nil, false
+	}
+	parts, jok := unwrapJoined(fe.err)
+	if !jok || len(parts) == 0 {
+		return nil, false
+	}
+	var ps []Problem
+	for _, part := range parts {
+		ps = append(ps, flattenValidate(FieldError(fe.field, part), g, depth+1)...)
+	}
+	return ps, true
 }
 
 func flattenJoined(parts []error, original error, g group, depth int) []Problem {
@@ -43,13 +70,136 @@ func flattenJoined(parts []error, original error, g group, depth int) []Problem 
 }
 
 func oneValidateProblem(err error, g group) Problem {
-	return Problem{
+	p := Problem{
 		Op:   OpValidate,
 		Env:  g.env,
 		Path: g.path,
 		Msg:  err.Error(),
 		Err:  err,
 	}
+	field, ok := fieldName(err)
+	if !ok {
+		return p
+	}
+	switch hit := g.lookupField(field); hit.kind {
+	case fieldHitOK:
+		p.Env = hit.ref.env
+		p.Path = hit.ref.path
+		p.Secret = hit.ref.secret
+		p.Msg = fieldText(err)
+	case fieldHitAmbiguous:
+		p.Msg = withDetail(fmt.Sprintf("field %q matches %s", field, strings.Join(hit.paths, ", ")), fieldText(err))
+	case fieldHitEmpty:
+		p.Msg = withDetail("empty field name", fieldText(err))
+	default:
+		p.Msg = withDetail(fmt.Sprintf("unknown field %q", field), fieldText(err))
+	}
+	return p
+}
+
+func withDetail(prefix, msg string) string {
+	if msg == "" {
+		return prefix
+	}
+	return prefix + ": " + msg
+}
+
+// fieldText is the message Load should show for a FieldError.
+// A bare FieldError contributes err's text. A wrapper keeps its own text,
+// which already includes that message.
+func fieldText(err error) string {
+	fe, ok := err.(*fieldError) //nolint:errorlint // only a bare FieldError drops nothing but the field metadata
+	if !ok || fe == nil || fe.err == nil {
+		return err.Error()
+	}
+	return fe.err.Error()
+}
+
+func fieldName(err error) (string, bool) {
+	fe := outermostField(err)
+	if fe == nil {
+		return "", false
+	}
+	return fe.field, true
+}
+
+func outermostField(err error) *fieldError {
+	for depth := 0; err != nil && depth < maxValidateUnwrap; depth++ {
+		fe, ok := err.(*fieldError) //nolint:errorlint // the outermost FieldError names the field
+		if ok {
+			return fe
+		}
+		err = unwrapSingle(err)
+	}
+	return nil
+}
+
+type fieldHitKind int
+
+const (
+	fieldHitNone fieldHitKind = iota
+	fieldHitOK
+	fieldHitEmpty
+	fieldHitAmbiguous
+)
+
+type fieldHit struct {
+	kind  fieldHitKind
+	ref   fieldRef
+	paths []string
+}
+
+func (g group) lookupField(name string) fieldHit {
+	if strings.TrimSpace(name) == "" {
+		return fieldHit{kind: fieldHitEmpty}
+	}
+	if g.fields != nil {
+		if ref, ok := g.fields[name]; ok {
+			return fieldHit{kind: fieldHitOK, ref: ref}
+		}
+	}
+	if strings.Contains(name, ".") {
+		return fieldHit{kind: fieldHitNone}
+	}
+	var matches []fieldRef
+	for _, ref := range g.fields {
+		if promotedField(ref.steps) == name {
+			matches = append(matches, ref)
+		}
+	}
+	switch len(matches) {
+	case 0:
+		return fieldHit{kind: fieldHitNone}
+	case 1:
+		return fieldHit{kind: fieldHitOK, ref: matches[0]}
+	default:
+		paths := make([]string, len(matches))
+		for i, ref := range matches {
+			paths[i] = stepPath(ref.steps)
+		}
+		sort.Strings(paths)
+		return fieldHit{kind: fieldHitAmbiguous, paths: paths}
+	}
+}
+
+func promotedField(steps []nameStep) string {
+	if len(steps) == 0 {
+		return ""
+	}
+	for _, step := range steps[:len(steps)-1] {
+		if !step.anon {
+			return ""
+		}
+	}
+	return steps[len(steps)-1].name
+}
+
+func stepPath(steps []nameStep) string {
+	names := make([]string, len(steps))
+	for i, step := range steps {
+		names[i] = step.name
+	}
+	return strings.Join(names, ".")
 }
 
 // exactConfProblems reports problems only when err is an *Error itself.
@@ -109,6 +259,10 @@ func validateSplits(err error, depth int) bool {
 	}
 	if _, ok := err.(*Error); ok { //nolint:errorlint // exact *Error, same as exactConfProblems
 		return true
+	}
+	if fe, ok := err.(*fieldError); ok && fe != nil { //nolint:errorlint // a FieldError that wraps a join still splits
+		parts, jok := unwrapJoined(fe.err)
+		return jok && len(parts) > 0
 	}
 	if parts, ok := unwrapJoined(err); ok && len(parts) > 0 {
 		return true
