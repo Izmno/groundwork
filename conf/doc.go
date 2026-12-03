@@ -120,6 +120,18 @@
 // variables, empty notempty values, and validation errors in one pass and
 // returns a single [*Error].
 //
+// Name the field a validation problem belongs to with [FieldError]. The
+// argument is the Go field name, or a dot path such as "DB.URL", relative
+// to the value whose Validate returned it. Load turns that into the full
+// variable name, so one method works under any prefix. A single name also
+// matches a field promoted from an embedded struct when the match is unique.
+//
+// errors.Join from Validate is one problem per joined error, with the same
+// bullets as a missing or invalid variable. An [*Error] returned from
+// Validate is copied as given. Do not put a secret value in the text. If a
+// secret string appears anyway, the problem message shows [SecretMask].
+// errors.Is and errors.As still reach the original error.
+//
 // Describe lists the schema. Explain prints the current values and where each
 // one came from (env, file, default, code, or unset). Both use the same names
 // as Load. Pass the same options, including FromMap, or Explain will look at
