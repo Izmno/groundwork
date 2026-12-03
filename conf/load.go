@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"sort"
 	"strings"
 
 	"github.com/Izmno/groundwork/internal/walk"
@@ -166,11 +167,73 @@ func apply(root reflect.Value, sch *schema, s *settings, useEnv bool) []Problem 
 	return ps
 }
 
+// secretValues lists the secret strings on g, longest first, so a shorter
+// secret that is a prefix of a longer one is not substituted first.
+// Only string values are listed. A secret made only of '*' is skipped so
+// the mask cannot grow by replacing itself.
+func secretValues(root reflect.Value, g group) []string {
+	if len(g.fields) == 0 {
+		return nil
+	}
+	seen := map[string]struct{}{}
+	var out []string
+	for _, ref := range g.fields {
+		if !ref.secret {
+			continue
+		}
+		text := secretString(root, ref.index)
+		if !maskableSecret(text) {
+			continue
+		}
+		if _, ok := seen[text]; ok {
+			continue
+		}
+		seen[text] = struct{}{}
+		out = append(out, text)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if len(out[i]) != len(out[j]) {
+			return len(out[i]) > len(out[j])
+		}
+		return out[i] < out[j]
+	})
+	return out
+}
+
+func maskableSecret(secret string) bool {
+	if secret == "" || secret == SecretMask {
+		return false
+	}
+	for _, r := range secret {
+		if r != '*' {
+			return true
+		}
+	}
+	return false
+}
+
+func secretString(root reflect.Value, index []int) string {
+	v, ok := walk.Lookup(root, index)
+	if !ok || !v.IsValid() {
+		return ""
+	}
+	for v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface {
+		if v.IsNil() {
+			return ""
+		}
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.String {
+		return ""
+	}
+	return v.String()
+}
+
 func validateGroups(root reflect.Value, groups []group) []Problem {
 	var ps []Problem
 	for _, g := range groups {
 		err := callValidate(groupValue(root, g))
-		ps = append(ps, problemsForValidate(err, g)...)
+		ps = append(ps, problemsForValidate(err, g, root)...)
 	}
 	return ps
 }

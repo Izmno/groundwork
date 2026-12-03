@@ -444,6 +444,119 @@ func (secretNamed) Validate() error {
 	return FieldError("Token", errors.New("token rejected"))
 }
 
+var errTokenRejected = errors.New("token rejected")
+
+type leakyToken struct {
+	Token string `conf:"secret"`
+	Batch int
+}
+
+func (s leakyToken) Validate() error {
+	return errors.Join(
+		FieldError("Token", fmt.Errorf("%w: %s", errTokenRejected, s.Token)),
+		FieldErrorf("Batch", "batch %d", s.Batch),
+	)
+}
+
+type leakyPlain struct {
+	Token string `conf:"secret"`
+}
+
+func (s leakyPlain) Validate() error {
+	return errors.New("bad " + s.Token)
+}
+
+type prefixSecret struct {
+	Token string `conf:"secret"`
+	Extra string `conf:"secret"`
+}
+
+func (s prefixSecret) Validate() error {
+	return errors.New("saw " + s.Extra)
+}
+
+type ptrSecret struct {
+	Token *string `conf:"secret"`
+}
+
+func (s ptrSecret) Validate() error {
+	if s.Token == nil {
+		return errors.New("missing token")
+	}
+	return FieldError("Token", errors.New("rejected "+*s.Token))
+}
+
+func TestValidateHidesSecretStrings(t *testing.T) {
+	t.Parallel()
+	const token = "super-secret-token-value"
+	const longer = "super-secret-token-value-extra"
+
+	t.Run("field error and a sibling", func(t *testing.T) {
+		t.Parallel()
+		_, err := Load[leakyToken](FromMap(map[string]string{
+			"TOKEN": token,
+			"BATCH": "5",
+		}))
+		want := strings.Join([]string{
+			"conf: 2 problems",
+			"  - TOKEN (Token): token rejected: " + SecretMask,
+			"  - BATCH (Batch): batch 5",
+		}, "\n")
+		if err == nil || err.Error() != want {
+			t.Fatal("masked load error did not match")
+		}
+		if strings.Contains(err.Error(), token) {
+			t.Fatal("secret leaked in the load error")
+		}
+		if !errors.Is(err, errTokenRejected) {
+			t.Fatal("sentinel was dropped while masking")
+		}
+		ps := Problems(err)
+		if len(ps) != 2 || !ps[0].Secret || ps[0].Value != "" {
+			t.Fatal("secret problem was not marked")
+		}
+		if ps[0].Err == nil || strings.Contains(ps[0].Err.Error(), token) {
+			t.Fatal("problem error text still contains the secret")
+		}
+		if ps[1].Msg != "batch 5" || ps[1].Secret {
+			t.Fatal("non-secret problem was rewritten")
+		}
+	})
+
+	t.Run("plain error", func(t *testing.T) {
+		t.Parallel()
+		_, err := Load[leakyPlain](FromMap(map[string]string{"TOKEN": token}))
+		want := "conf: 1 problem\n  - leakyPlain: bad " + SecretMask
+		if err == nil || err.Error() != want || strings.Contains(err.Error(), token) {
+			t.Fatal("plain Validate error leaked the secret")
+		}
+	})
+
+	t.Run("longer secret is masked before a prefix of it", func(t *testing.T) {
+		t.Parallel()
+		_, err := Load[prefixSecret](FromMap(map[string]string{
+			"TOKEN": token,
+			"EXTRA": longer,
+		}))
+		if err == nil || strings.Contains(err.Error(), token) || strings.Contains(err.Error(), longer) {
+			t.Fatal("a secret prefix survived masking")
+		}
+		want := "conf: 1 problem\n  - prefixSecret: saw " + SecretMask
+		if err.Error() != want {
+			t.Fatal("longer secret was not masked whole")
+		}
+	})
+
+	t.Run("pointer string", func(t *testing.T) {
+		t.Parallel()
+		_, err := Load[ptrSecret](FromMap(map[string]string{"TOKEN": token}))
+		want := "conf: 1 problem\n  - TOKEN (Token): rejected " + SecretMask
+		if err == nil || err.Error() != want || strings.Contains(err.Error(), token) {
+			t.Fatal("pointer secret leaked")
+		}
+	})
+}
+
 func TestFieldErrorMarksSecretProblems(t *testing.T) {
 	t.Parallel()
 	const token = "super-secret-token-value"

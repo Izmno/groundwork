@@ -2,6 +2,7 @@ package conf
 
 import (
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 )
@@ -14,35 +15,35 @@ const maxValidateUnwrap = 64
 // An *Error is copied unchanged. errors.Join, and any error that unwraps to
 // a list, becomes one problem per element. A single-error wrapper around
 // either of those is opened so the inner pieces are not glued into one line.
-func problemsForValidate(err error, g group) []Problem {
-	return flattenValidate(err, g, 0)
+func problemsForValidate(err error, g group, root reflect.Value) []Problem {
+	return flattenValidate(err, g, root, 0)
 }
 
-func flattenValidate(err error, g group, depth int) []Problem {
+func flattenValidate(err error, g group, root reflect.Value, depth int) []Problem {
 	if err == nil {
 		return nil
 	}
 	if depth > maxValidateUnwrap {
-		return []Problem{oneValidateProblem(err, g)}
+		return []Problem{oneValidateProblem(err, g, root)}
 	}
 	if ps, ok := exactConfProblems(err); ok {
 		return ps
 	}
 	if parts, ok := unwrapJoined(err); ok {
-		return flattenJoined(parts, err, g, depth)
+		return flattenJoined(parts, err, g, root, depth)
 	}
-	if ps, ok := splitFieldJoin(err, g, depth); ok {
+	if ps, ok := splitFieldJoin(err, g, root, depth); ok {
 		return ps
 	}
 	if inner := unwrapSingle(err); inner != nil && validateSplits(inner, depth+1) {
-		return flattenValidate(inner, g, depth+1)
+		return flattenValidate(inner, g, root, depth+1)
 	}
-	return []Problem{oneValidateProblem(err, g)}
+	return []Problem{oneValidateProblem(err, g, root)}
 }
 
 // splitFieldJoin reports each element of a join wrapped by FieldError, and
 // keeps the field name on every element.
-func splitFieldJoin(err error, g group, depth int) ([]Problem, bool) {
+func splitFieldJoin(err error, g group, root reflect.Value, depth int) ([]Problem, bool) {
 	fe, ok := err.(*fieldError) //nolint:errorlint // exact FieldError, so the field is not lost in a join
 	if !ok || fe == nil {
 		return nil, false
@@ -53,23 +54,23 @@ func splitFieldJoin(err error, g group, depth int) ([]Problem, bool) {
 	}
 	var ps []Problem
 	for _, part := range parts {
-		ps = append(ps, flattenValidate(FieldError(fe.field, part), g, depth+1)...)
+		ps = append(ps, flattenValidate(FieldError(fe.field, part), g, root, depth+1)...)
 	}
 	return ps, true
 }
 
-func flattenJoined(parts []error, original error, g group, depth int) []Problem {
+func flattenJoined(parts []error, original error, g group, root reflect.Value, depth int) []Problem {
 	if len(parts) == 0 {
-		return []Problem{oneValidateProblem(original, g)}
+		return []Problem{oneValidateProblem(original, g, root)}
 	}
 	var ps []Problem
 	for _, part := range parts {
-		ps = append(ps, flattenValidate(part, g, depth+1)...)
+		ps = append(ps, flattenValidate(part, g, root, depth+1)...)
 	}
 	return ps
 }
 
-func oneValidateProblem(err error, g group) Problem {
+func oneValidateProblem(err error, g group, root reflect.Value) Problem {
 	p := Problem{
 		Op:   OpValidate,
 		Env:  g.env,
@@ -77,25 +78,57 @@ func oneValidateProblem(err error, g group) Problem {
 		Msg:  err.Error(),
 		Err:  err,
 	}
-	field, ok := fieldName(err)
-	if !ok {
+	if field, ok := fieldName(err); ok {
+		switch hit := g.lookupField(field); hit.kind {
+		case fieldHitOK:
+			p.Env = hit.ref.env
+			p.Path = hit.ref.path
+			p.Secret = hit.ref.secret
+			p.Msg = fieldText(err)
+		case fieldHitAmbiguous:
+			p.Msg = withDetail(fmt.Sprintf("field %q matches %s", field, strings.Join(hit.paths, ", ")), fieldText(err))
+		case fieldHitEmpty:
+			p.Msg = withDetail("empty field name", fieldText(err))
+		default:
+			p.Msg = withDetail(fmt.Sprintf("unknown field %q", field), fieldText(err))
+		}
+	}
+	return maskSecretText(p, err, g, root)
+}
+
+// maskSecretText replaces secret string values that show up in the problem
+// message. The wrapped error stays reachable for errors.Is and errors.As.
+// Its Error text is the masked message, so printing the problem does not
+// print the secret. An *Error returned from Validate is copied unchanged.
+func maskSecretText(p Problem, err error, g group, root reflect.Value) Problem {
+	secrets := secretValues(root, g)
+	if len(secrets) == 0 || p.Msg == "" {
 		return p
 	}
-	switch hit := g.lookupField(field); hit.kind {
-	case fieldHitOK:
-		p.Env = hit.ref.env
-		p.Path = hit.ref.path
-		p.Secret = hit.ref.secret
-		p.Msg = fieldText(err)
-	case fieldHitAmbiguous:
-		p.Msg = withDetail(fmt.Sprintf("field %q matches %s", field, strings.Join(hit.paths, ", ")), fieldText(err))
-	case fieldHitEmpty:
-		p.Msg = withDetail("empty field name", fieldText(err))
-	default:
-		p.Msg = withDetail(fmt.Sprintf("unknown field %q", field), fieldText(err))
+	cleaned := p.Msg
+	for _, secret := range secrets {
+		cleaned = strings.ReplaceAll(cleaned, secret, SecretMask)
 	}
+	if cleaned == p.Msg {
+		return p
+	}
+	p.Msg = cleaned
+	p.Err = scrubbedError{msg: cleaned, err: err}
+	p.Secret = true
+	p.Value = ""
 	return p
 }
+
+// scrubbedError is a problem's Err after a secret string was removed from
+// the text. Unwrap returns the original error.
+type scrubbedError struct {
+	msg string
+	err error
+}
+
+func (e scrubbedError) Error() string { return e.msg }
+
+func (e scrubbedError) Unwrap() error { return e.err }
 
 func withDetail(prefix, msg string) string {
 	if msg == "" {

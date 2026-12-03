@@ -18,7 +18,9 @@ import "fmt"
 // per joined error, and each FieldError points at its own variable.
 //
 // The text of err is what operators see. Do not put a secret value in it.
-// Load does not add one. errors.Is and errors.As still reach err.
+// When a secret string field's value appears in that text anyway, Load
+// replaces it with [SecretMask] in the problem message. errors.Is and
+// errors.As still reach err. A secret that is not a string is not replaced.
 func FieldError(field string, err error) error {
 	if err == nil {
 		return nil
