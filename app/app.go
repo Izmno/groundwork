@@ -269,6 +269,15 @@ func (a *App) run(ctx context.Context) error {
 	}
 	stopErr := a.stopAll(ctx, svcCancel, started, cfg, reachedRunning, w)
 	a.setState(StateStopped)
+	// A worker may report the first failure only after shutdown has started.
+	// RunFunc reports before Stop returns, so collect it before leaving Run.
+	if late := takeErr(failCh); late != nil {
+		if cause == nil {
+			cause = late
+		} else {
+			cause = errors.Join(cause, late)
+		}
+	}
 	return joinErr(cause, stopErr)
 }
 
