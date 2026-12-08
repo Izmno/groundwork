@@ -2,10 +2,10 @@ package conf
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"os"
 	"reflect"
+	"sort"
 	"strings"
 
 	"github.com/Izmno/groundwork/internal/walk"
@@ -57,7 +57,7 @@ func LoadInto(dst any, opts ...Option) error {
 // ApplyDefaults writes default tags into dst without reading the environment.
 // Only fields that are still zero change, so constructors can pre-fill a value
 // and let the tag supply the rest. dst must be a non-nil pointer to a struct.
-// Required checks and Validate run during Load, not here.
+// Required and notempty checks, and Validate, run during Load, not here.
 func ApplyDefaults(dst any) error {
 	root, err := structPtr(dst)
 	if err != nil {
@@ -93,6 +93,9 @@ func structPtr(dst any) (reflect.Value, error) {
 func apply(root reflect.Value, sch *schema, s *settings, useEnv bool) []Problem {
 	dec := decoder{custom: s.decoders}
 	var ps []Problem
+	// A parse or file error means the configured text never became the field
+	// value. notempty skips those leaves so the earlier problem stands alone.
+	blocked := map[*leaf]struct{}{}
 	for _, f := range sch.leaves {
 		if f.broken || !f.hasDef {
 			continue
@@ -103,10 +106,12 @@ func apply(root reflect.Value, sch *schema, s *settings, useEnv bool) []Problem 
 		}
 		val, err := dec.decode(f.def, f.typ, f.sep, f.kv)
 		if err != nil {
+			blocked[f] = struct{}{}
 			ps = append(ps, parseProblem(f, f.def, err))
 			continue
 		}
 		if err := walk.Set(root, f.index, val); err != nil {
+			blocked[f] = struct{}{}
 			ps = append(ps, Problem{Op: OpParse, Env: f.env, Path: f.path, Msg: err.Error(), Err: err})
 		}
 	}
@@ -119,6 +124,7 @@ func apply(root reflect.Value, sch *schema, s *settings, useEnv bool) []Problem 
 		}
 		raw, ok, err := lookupLeaf(s, f)
 		if err != nil {
+			blocked[f] = struct{}{}
 			ps = append(ps, fileProblem(f, err))
 			continue
 		}
@@ -127,16 +133,24 @@ func apply(root reflect.Value, sch *schema, s *settings, useEnv bool) []Problem 
 		}
 		val, err := dec.decode(raw, f.typ, f.sep, f.kv)
 		if err != nil {
+			blocked[f] = struct{}{}
 			ps = append(ps, parseProblem(f, raw, err))
 			continue
 		}
 		if err := walk.Set(root, f.index, val); err != nil {
+			blocked[f] = struct{}{}
 			ps = append(ps, Problem{Op: OpParse, Env: f.env, Path: f.path, Msg: err.Error(), Err: err})
 		}
 	}
 	for _, f := range sch.leaves {
 		if f.broken || !f.required {
 			continue
+		}
+		// A required field allocates nil struct pointers along its path,
+		// including when the variable is missing and nothing else was applied.
+		// The leaf itself stays unchanged.
+		if err := walk.Ensure(root, f.index); err != nil {
+			ps = append(ps, Problem{Op: OpParse, Env: f.env, Path: f.path, Msg: err.Error(), Err: err})
 		}
 		if !leafPresent(s, f) {
 			ps = append(ps, Problem{
@@ -147,9 +161,190 @@ func apply(root reflect.Value, sch *schema, s *settings, useEnv bool) []Problem 
 			})
 		}
 	}
+	ps = append(ps, notEmptyProblems(root, sch, blocked)...)
 	ps = append(ps, validateGroups(root, sch.groups)...)
 	ps = append(ps, strictProblems(s, sch)...)
 	return ps
+}
+
+// secretValues lists the secret strings on g, longest first, so a shorter
+// secret that is a prefix of a longer one is not substituted first.
+// Only string values are listed. A secret made only of '*' is skipped so
+// the mask cannot grow by replacing itself.
+func secretValues(root reflect.Value, g group) []string {
+	if len(g.fields) == 0 {
+		return nil
+	}
+	seen := map[string]struct{}{}
+	var out []string
+	for _, ref := range g.fields {
+		if !ref.secret {
+			continue
+		}
+		text := secretString(root, ref.index)
+		if !maskableSecret(text) {
+			continue
+		}
+		if _, ok := seen[text]; ok {
+			continue
+		}
+		seen[text] = struct{}{}
+		out = append(out, text)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if len(out[i]) != len(out[j]) {
+			return len(out[i]) > len(out[j])
+		}
+		return out[i] < out[j]
+	})
+	return out
+}
+
+func maskableSecret(secret string) bool {
+	if secret == "" || secret == SecretMask {
+		return false
+	}
+	for _, r := range secret {
+		if r != '*' {
+			return true
+		}
+	}
+	return false
+}
+
+func secretString(root reflect.Value, index []int) string {
+	v, ok := walk.Lookup(root, index)
+	if !ok || !v.IsValid() {
+		return ""
+	}
+	for v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface {
+		if v.IsNil() {
+			return ""
+		}
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.String {
+		return ""
+	}
+	return v.String()
+}
+
+func validateGroups(root reflect.Value, groups []group) []Problem {
+	var ps []Problem
+	for _, g := range groups {
+		err := callValidate(groupValue(root, g))
+		ps = append(ps, problemsForValidate(err, g, root)...)
+	}
+	return ps
+}
+
+func groupValue(root reflect.Value, g group) reflect.Value {
+	if g.root {
+		return root
+	}
+	v, ok := walk.Lookup(root, g.index)
+	if !ok {
+		return reflect.Value{}
+	}
+	return v
+}
+
+func callValidate(v reflect.Value) error {
+	if !v.IsValid() {
+		return nil
+	}
+	if v.Kind() == reflect.Pointer {
+		if v.IsNil() {
+			return nil
+		}
+		if ok, err := invokeValidator(v); ok {
+			return err
+		}
+		v = v.Elem()
+	}
+	if ok, err := invokeValidator(v); ok {
+		return err
+	}
+	if v.CanAddr() {
+		if ok, err := invokeValidator(v.Addr()); ok {
+			return err
+		}
+	}
+	return nil
+}
+
+func invokeValidator(v reflect.Value) (bool, error) {
+	if !v.IsValid() || !v.CanInterface() {
+		return false, nil
+	}
+	val, ok := v.Interface().(Validator)
+	if !ok {
+		return false, nil
+	}
+	return true, val.Validate()
+}
+
+// notEmptyProblems reports fields whose resolved value is empty.
+// An unset field is empty unless a default or a value set in code filled it.
+// Nil slices and maps are empty, as are length zero. Pointers are followed.
+func notEmptyProblems(root reflect.Value, sch *schema, blocked map[*leaf]struct{}) []Problem {
+	var ps []Problem
+	for _, f := range sch.leaves {
+		if f.broken || !f.notEmpty {
+			continue
+		}
+		if _, skip := blocked[f]; skip {
+			continue
+		}
+		cur, ok := walk.Lookup(root, f.index)
+		if ok && !valueEmpty(cur) {
+			continue
+		}
+		ps = append(ps, emptyProblem(f))
+	}
+	return ps
+}
+
+func valueEmpty(v reflect.Value) bool {
+	if !v.IsValid() {
+		return true
+	}
+	for v.Kind() == reflect.Pointer {
+		if v.IsNil() {
+			return true
+		}
+		v = v.Elem()
+	}
+	switch v.Kind() {
+	case reflect.String, reflect.Slice, reflect.Map:
+		return v.Len() == 0
+	default:
+		return false
+	}
+}
+
+func emptyProblem(f *leaf) Problem {
+	p := Problem{
+		Op:   OpNotEmpty,
+		Env:  f.env,
+		Path: f.path,
+		Msg:  "value is empty",
+	}
+	if f.secret {
+		// Emptiness is the failure, so there is no text to mask. Secret still
+		// marks the problem so a caller does not print a value.
+		p.Secret = true
+	}
+	return p
+}
+
+// fileVarSuffix is appended to a secret's variable to name the file that
+// holds the value. Load, strict mode, and generated docs share this suffix.
+const fileVarSuffix = "_FILE"
+
+// fileVar is the environment variable that names a file for the secret env.
+func fileVar(env string) string {
+	return env + fileVarSuffix
 }
 
 func lookupLeaf(s *settings, f *leaf) (raw string, ok bool, err error) {
@@ -159,13 +354,13 @@ func lookupLeaf(s *settings, f *leaf) (raw string, ok bool, err error) {
 	if !f.secret {
 		return "", false, nil
 	}
-	path, found := s.lookup(f.env + "_FILE")
+	path, found := s.lookup(fileVar(f.env))
 	if !found {
 		return "", false, nil
 	}
 	path = strings.TrimSpace(path)
 	if path == "" {
-		return "", true, fmt.Errorf("%s_FILE is empty", f.env)
+		return "", true, fmt.Errorf("%s is empty", fileVar(f.env))
 	}
 	text, readErr := readSecretFile(path)
 	if readErr != nil {
@@ -179,7 +374,7 @@ func leafPresent(s *settings, f *leaf) bool {
 		return true
 	}
 	if f.secret {
-		if _, ok := s.lookup(f.env + "_FILE"); ok {
+		if _, ok := s.lookup(fileVar(f.env)); ok {
 			return true
 		}
 	}
@@ -218,78 +413,10 @@ func parseProblem(f *leaf, raw string, err error) Problem {
 func fileProblem(f *leaf, err error) Problem {
 	return Problem{
 		Op:     OpFile,
-		Env:    f.env + "_FILE",
+		Env:    fileVar(f.env),
 		Path:   f.path,
 		Secret: true,
 		Msg:    err.Error(),
 		Err:    err,
 	}
-}
-
-func validateGroups(root reflect.Value, groups []group) []Problem {
-	var ps []Problem
-	for _, g := range groups {
-		var v reflect.Value
-		if g.root {
-			v = root
-		} else {
-			fv, ok := walk.Lookup(root, g.index)
-			if !ok {
-				continue
-			}
-			v = fv
-		}
-		err := callValidate(v)
-		if err == nil {
-			continue
-		}
-		var ce *Error
-		if errors.As(err, &ce) {
-			ps = append(ps, ce.Problems...)
-			continue
-		}
-		ps = append(ps, Problem{
-			Op:   OpValidate,
-			Env:  g.env,
-			Path: g.path,
-			Msg:  err.Error(),
-			Err:  err,
-		})
-	}
-	return ps
-}
-
-func callValidate(v reflect.Value) error {
-	if !v.IsValid() {
-		return nil
-	}
-	if v.Kind() == reflect.Pointer {
-		if v.IsNil() {
-			return nil
-		}
-		if ok, err := invokeValidator(v); ok {
-			return err
-		}
-		v = v.Elem()
-	}
-	if ok, err := invokeValidator(v); ok {
-		return err
-	}
-	if v.CanAddr() {
-		if ok, err := invokeValidator(v.Addr()); ok {
-			return err
-		}
-	}
-	return nil
-}
-
-func invokeValidator(v reflect.Value) (bool, error) {
-	if !v.IsValid() || !v.CanInterface() {
-		return false, nil
-	}
-	val, ok := v.Interface().(Validator)
-	if !ok {
-		return false, nil
-	}
-	return true, val.Validate()
 }

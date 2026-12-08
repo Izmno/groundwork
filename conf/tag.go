@@ -63,8 +63,11 @@ func parseEnvTag(tag reflect.StructTag) (envTag, error) {
 
 // confFlags is the parsed conf tag. Add a behavior flag by extending
 // parseConfTag; do not overload env, default, or desc.
+//
+// notempty is one word. There is no nonempty or non-empty alias.
 type confFlags struct {
 	required bool
+	notEmpty bool
 	secret   bool
 }
 
@@ -82,6 +85,8 @@ func parseConfTag(tag reflect.StructTag) (confFlags, error) {
 		switch name {
 		case "required":
 			f.required = true
+		case "notempty":
+			f.notEmpty = true
 		case "secret":
 			f.secret = true
 		default:

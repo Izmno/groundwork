@@ -73,6 +73,13 @@ func Set(root reflect.Value, index []int, val reflect.Value) error {
 	return nil
 }
 
+// Ensure allocates nil struct pointers along index and leaves the leaf as it is.
+// root must be an addressable struct value.
+func Ensure(root reflect.Value, index []int) error {
+	_, err := ensure(root, index)
+	return err
+}
+
 func ensure(root reflect.Value, index []int) (reflect.Value, error) {
 	if !root.IsValid() || root.Kind() != reflect.Struct {
 		return reflect.Value{}, fmt.Errorf("walk: root must be a struct")

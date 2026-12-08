@@ -30,7 +30,7 @@
 //	env:"-"        ignore the field and its children
 //	env:",inline"  flatten a nested struct: it adds no name segment
 //	default:"..."  value used while the field is still at its zero value
-//	conf:"required,secret"
+//	conf:"required,notempty,secret"
 //	desc:"..."     text for Describe, Markdown, and DotEnv
 //	sep:","        separator for slices and for map pairs (default ",")
 //	kv:":"         separator between a map key and its value (default ":")
@@ -60,12 +60,47 @@
 // when NAME itself is unset. The file's trailing newlines are removed. When
 // both are set, the variable wins.
 //
+// notempty rejects an empty result. It is valid on a string, a slice, a map,
+// or a pointer to one of those, and rejected on every other kind, including a
+// struct. A string is empty at length zero. A slice or map is empty when it
+// has no elements, whether nil or not. A pointer is empty when it is nil or
+// the value it points at is empty. The check uses the value once defaults,
+// values set in code, and the environment have been applied. An unset field
+// with no other value is empty, so notempty can fail without required.
+// required stays a presence check: an empty string satisfies it and fails
+// notempty. A non-empty default satisfies notempty and does not satisfy
+// required. An empty default does not satisfy notempty.
+//
+// Whitespace is part of a string, so a string of spaces is not empty. A slice
+// or map whose text is only whitespace decodes as no elements. notempty does
+// not look inside elements: a slice of one empty string has an element.
+//
+// On a secret, the variable wins over NAME_FILE even when the variable is
+// empty, and the file is not read. A file that is empty after trailing
+// newlines are removed is an empty value. A NAME_FILE that is blank or names
+// a file that cannot be read is a file error, and notempty is not also
+// reported for that field. A value that cannot be parsed is a parse error,
+// and notempty is not also reported. The empty problem does not include the
+// value. Secret fields are marked secret so callers do not print one.
+// ApplyDefaults does not enforce notempty, required, or Validate.
+//
 // Supported field types are the basic kinds, time.Duration, time.Time
 // (RFC3339, fractional seconds allowed), url.URL and *url.URL, slog.Level,
 // slices, maps, pointers, encoding.TextUnmarshaler, and types registered with
 // WithDecoder. A defined type otherwise uses its underlying kind. slog.Level's
 // zero value is INFO. Level names are case-insensitive and a plain integer is
 // accepted.
+//
+// Describe, Markdown, and DotEnv name those types for an operator.
+// time.Duration is "duration (e.g. 300ms)", time.Time is "time (RFC3339)",
+// url.URL is "url", and slog.Level is "log level (DEBUG, INFO, WARN, ERROR,
+// or an integer)". A slice is "list of ...", a map is "map of ... to ...",
+// and the separator from sep or kv is part of the name. A pointer is named
+// after the value it points at. A TextUnmarshaler or a WithDecoder type is
+// "text" unless it implements [TypeNamer]. ConfType returns the hint to show,
+// such as "HH:MM" or "json|text". An empty hint is ignored. ConfType is
+// called on the zero value, and a hint on a list or a map replaces the whole
+// name.
 //
 // Slices and maps are comma-separated (a,b and k:v). There is no escape
 // syntax; change sep or kv when a value must contain the default separator.
@@ -82,12 +117,31 @@
 // When the outer type declares its own Validate, both run. The outer method
 // shadows the embedded one for a call on the outer value, and the embedded
 // value is still checked. Load collects parse errors, missing required
-// variables, and validation errors in one pass and returns a single [*Error].
+// variables, empty notempty values, and validation errors in one pass and
+// returns a single [*Error].
+//
+// Name the field a validation problem belongs to with [FieldError]. The
+// argument is the Go field name, or a dot path such as "DB.URL", relative
+// to the value whose Validate returned it. Load turns that into the full
+// variable name, so one method works under any prefix. A single name also
+// matches a field promoted from an embedded struct when the match is unique.
+//
+// errors.Join from Validate is one problem per joined error, with the same
+// bullets as a missing or invalid variable. An [*Error] returned from
+// Validate is copied as given. Do not put a secret value in the text. If a
+// secret string appears anyway, the problem message shows [SecretMask].
+// errors.Is and errors.As still reach the original error.
 //
 // Describe lists the schema. Explain prints the current values and where each
 // one came from (env, file, default, code, or unset). Both use the same names
 // as Load. Pass the same options, including FromMap, or Explain will look at
 // the process environment instead of the map you loaded from.
+//
+// Markdown and DotEnv render that schema as a table and as a .env.example
+// file. For a secret they name the NAME_FILE alternative. NAME_FILE is a
+// path. Trailing newlines are removed from the file. When both are set, NAME
+// wins, even if NAME is empty. DotEnv leaves NAME_FILE commented out, because
+// an empty path is a file error.
 //
 // Strict reports variables that start with the prefix but match no field, which
 // catches typos. Without a prefix, strict mode is only safe with FromMap,
