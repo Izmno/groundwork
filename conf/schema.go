@@ -20,7 +20,11 @@ import (
 // dispatches to the outer method, and the embedded value is checked as well.
 //
 // Validate may return an *Error to contribute several problems, each with its
-// own variable name. Any other error becomes one problem on the value's path.
+// own variable name. Those problems are copied as they are. An errors.Join is
+// one problem per joined error. FieldError names a field of this value; Load
+// resolves that name to the variable, including the prefix. A wrapper around
+// an *Error or a join is opened so the pieces stay separate. Any other error
+// becomes one problem on the value's path.
 type Validator interface {
 	Validate() error
 }
@@ -32,6 +36,7 @@ type leaf struct {
 	env      string
 	path     string
 	index    []int
+	steps    []nameStep
 	typ      reflect.Type
 	display  string
 	def      string
@@ -45,12 +50,32 @@ type leaf struct {
 	broken   bool
 }
 
+// nameStep is one Go field on the path from the root.
+// anon is true when the field is embedded, so a bare name can still find it.
+type nameStep struct {
+	name string
+	anon bool
+}
+
+// fieldRef is one variable as seen from a validating value.
+// steps are relative to that value. index runs from the root.
+type fieldRef struct {
+	env    string
+	path   string
+	secret bool
+	index  []int
+	steps  []nameStep
+}
+
 // group is a value that implements Validator. index is nil only for the root.
+// fields maps a Go field path, relative to this value, to its variable.
 type group struct {
-	path  string
-	env   string
-	index []int
-	root  bool
+	path   string
+	env    string
+	index  []int
+	root   bool
+	steps  []nameStep
+	fields map[string]fieldRef
 }
 
 type schema struct {
@@ -81,11 +106,12 @@ func (b *builder) build(t reflect.Type) {
 	}
 	// covered is true when an embedded field already runs the method that
 	// embedding would promote onto the root.
-	covered := b.walk(t, nil, nil, segs)
+	covered := b.walk(t, nil, nil, segs, nil)
 	b.noteRootValidator(t, covered)
+	b.indexFields()
 }
 
-func (b *builder) walk(t reflect.Type, index []int, names, segs []string) bool {
+func (b *builder) walk(t reflect.Type, index []int, names, segs []string, steps []nameStep) bool {
 	if t.Kind() == reflect.Pointer {
 		t = t.Elem()
 	}
@@ -95,14 +121,14 @@ func (b *builder) walk(t reflect.Type, index []int, names, segs []string) bool {
 	covered := false
 	for i := 0; i < t.NumField(); i++ {
 		sf := t.Field(i)
-		if b.visit(sf, appendInt(index, i), names, segs) {
+		if b.visit(sf, appendInt(index, i), names, segs, steps) {
 			covered = true
 		}
 	}
 	return covered
 }
 
-func (b *builder) visit(sf reflect.StructField, index []int, names, segs []string) bool {
+func (b *builder) visit(sf reflect.StructField, index []int, names, segs []string, steps []nameStep) bool {
 	if sf.Name == "_" {
 		return false
 	}
@@ -113,6 +139,7 @@ func (b *builder) visit(sf reflect.StructField, index []int, names, segs []strin
 		return false
 	}
 
+	nextSteps := appendStep(steps, nameStep{name: sf.Name, anon: sf.Anonymous})
 	pathGuess := joinPath(names, sf.Name)
 	et, err := parseEnvTag(sf.Tag)
 	if err != nil {
@@ -136,8 +163,8 @@ func (b *builder) visit(sf reflect.StructField, index []int, names, segs []strin
 		if err := b.rejectValueTags(sf, strings.Join(nextNames, ".")); err != nil {
 			b.add(Problem{Op: OpTag, Path: pathGuess, Msg: err.Error(), Err: err})
 		}
-		covered := b.walk(sf.Type, index, nextNames, segs)
-		return b.noteFieldValidator(sf, index, fallbackPath(nextNames, sf.Name), strings.Join(segs, "_"), true, covered)
+		covered := b.walk(sf.Type, index, nextNames, segs, nextSteps)
+		return b.noteFieldValidator(sf, index, fallbackPath(nextNames, sf.Name), strings.Join(segs, "_"), true, covered, nextSteps)
 	}
 
 	var nextSegs []string
@@ -170,14 +197,14 @@ func (b *builder) visit(sf reflect.StructField, index []int, names, segs []strin
 		if err := b.rejectValueTags(sf, path); err != nil {
 			b.add(Problem{Op: OpTag, Env: envName, Path: path, Msg: err.Error(), Err: err})
 		}
-		covered := b.walk(sf.Type, index, nextNames, nextSegs)
-		return b.noteFieldValidator(sf, index, path, envName, true, covered)
+		covered := b.walk(sf.Type, index, nextNames, nextSegs, nextSteps)
+		return b.noteFieldValidator(sf, index, path, envName, true, covered, nextSteps)
 	}
 
-	return b.addLeaf(sf, index, path, envName)
+	return b.addLeaf(sf, index, path, envName, nextSteps)
 }
 
-func (b *builder) addLeaf(sf reflect.StructField, index []int, path, envName string) bool {
+func (b *builder) addLeaf(sf reflect.StructField, index []int, path, envName string, steps []nameStep) bool {
 	flags, err := parseConfTag(sf.Tag)
 	if err != nil {
 		b.add(Problem{Op: OpTag, Env: envName, Path: path, Msg: err.Error(), Err: err})
@@ -232,6 +259,7 @@ func (b *builder) addLeaf(sf reflect.StructField, index []int, path, envName str
 		env:      envName,
 		path:     path,
 		index:    index,
+		steps:    cloneSteps(steps),
 		typ:      sf.Type,
 		display:  typeName(sf.Type, sep, kv, b.opt.decoders),
 		def:      def,
@@ -258,7 +286,7 @@ func (b *builder) addLeaf(sf reflect.StructField, index []int, path, envName str
 	b.schema.leaves = append(b.schema.leaves, f)
 	// A leaf is not walked, so a method it only has through embedding is the
 	// one call for that value.
-	return b.noteFieldValidator(sf, index, path, envName, false, false)
+	return b.noteFieldValidator(sf, index, path, envName, false, false, steps)
 }
 
 func (b *builder) rejectValueTags(sf reflect.StructField, path string) error {
@@ -316,7 +344,7 @@ func (b *builder) noteRootValidator(t reflect.Type, covered bool) {
 		return
 	}
 	if declaresValidator(t) || !covered {
-		b.addGroup(typeLabel(t), b.opt.prefix, nil, true)
+		b.addGroup(typeLabel(t), b.opt.prefix, nil, true, nil)
 	}
 }
 
@@ -329,7 +357,7 @@ func (b *builder) noteRootValidator(t reflect.Type, covered bool) {
 // sf already runs the method sf would only have through promotion.
 // An unexported field is not callable from another package, so its method is
 // left for the nearest exported parent that promotes it.
-func (b *builder) noteFieldValidator(sf reflect.StructField, index []int, path, envName string, descended, coveredByChild bool) bool {
+func (b *builder) noteFieldValidator(sf reflect.StructField, index []int, path, envName string, descended, coveredByChild bool, steps []nameStep) bool {
 	if !walk.Implements(sf.Type, validatorType) {
 		return false
 	}
@@ -345,7 +373,7 @@ func (b *builder) noteFieldValidator(sf reflect.StructField, index []int, path, 
 		record = true
 	}
 	if record {
-		b.addGroup(path, envName, index, false)
+		b.addGroup(path, envName, index, false, steps)
 	}
 	if !sf.Anonymous {
 		return false
@@ -356,12 +384,13 @@ func (b *builder) noteFieldValidator(sf reflect.StructField, index []int, path, 
 	return coveredByChild || record
 }
 
-func (b *builder) addGroup(path, envName string, index []int, root bool) {
+func (b *builder) addGroup(path, envName string, index []int, root bool, steps []nameStep) {
 	g := group{
 		path:  path,
 		env:   envName,
 		index: append([]int(nil), index...),
 		root:  root,
+		steps: cloneSteps(steps),
 	}
 	for _, prev := range b.schema.groups {
 		if !prev.root && !g.root && sameIndex(prev.index, g.index) {
@@ -489,4 +518,71 @@ func sameIndex(a, b []int) bool {
 		}
 	}
 	return true
+}
+
+func appendStep(base []nameStep, v nameStep) []nameStep {
+	out := make([]nameStep, len(base)+1)
+	copy(out, base)
+	out[len(base)] = v
+	return out
+}
+
+func cloneSteps(steps []nameStep) []nameStep {
+	if len(steps) == 0 {
+		return nil
+	}
+	out := make([]nameStep, len(steps))
+	copy(out, steps)
+	return out
+}
+
+// indexFields records each variable on every validating value that contains it.
+// The key is the Go field path relative to that value, so FieldError can name
+// "BatchSize" or "DB.URL" without knowing the prefix.
+func (b *builder) indexFields() {
+	for i := range b.schema.groups {
+		b.schema.groups[i].fields = map[string]fieldRef{}
+	}
+	for _, leaf := range b.schema.leaves {
+		b.attachField(leaf.steps, fieldRef{
+			env:    leaf.env,
+			path:   leaf.path,
+			secret: leaf.secret,
+			index:  append([]int(nil), leaf.index...),
+		})
+	}
+}
+
+func (b *builder) attachField(steps []nameStep, ref fieldRef) {
+	for i := range b.schema.groups {
+		g := &b.schema.groups[i]
+		rel, key, ok := relativeField(g.steps, steps)
+		if !ok {
+			continue
+		}
+		if _, exists := g.fields[key]; exists {
+			continue
+		}
+		ref.steps = rel
+		g.fields[key] = ref
+	}
+}
+
+// relativeField returns the steps of node that sit inside group, and the
+// dot path those steps spell. ok is false when node is not under group.
+func relativeField(group, node []nameStep) ([]nameStep, string, bool) {
+	if len(node) <= len(group) {
+		return nil, "", false
+	}
+	for i := range group {
+		if group[i].name != node[i].name {
+			return nil, "", false
+		}
+	}
+	rel := cloneSteps(node[len(group):])
+	names := make([]string, len(rel))
+	for i, step := range rel {
+		names[i] = step.name
+	}
+	return rel, strings.Join(names, "."), true
 }

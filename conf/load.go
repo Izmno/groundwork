@@ -2,10 +2,10 @@ package conf
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"os"
 	"reflect"
+	"sort"
 	"strings"
 
 	"github.com/Izmno/groundwork/internal/walk"
@@ -167,6 +167,123 @@ func apply(root reflect.Value, sch *schema, s *settings, useEnv bool) []Problem 
 	return ps
 }
 
+// secretValues lists the secret strings on g, longest first, so a shorter
+// secret that is a prefix of a longer one is not substituted first.
+// Only string values are listed. A secret made only of '*' is skipped so
+// the mask cannot grow by replacing itself.
+func secretValues(root reflect.Value, g group) []string {
+	if len(g.fields) == 0 {
+		return nil
+	}
+	seen := map[string]struct{}{}
+	var out []string
+	for _, ref := range g.fields {
+		if !ref.secret {
+			continue
+		}
+		text := secretString(root, ref.index)
+		if !maskableSecret(text) {
+			continue
+		}
+		if _, ok := seen[text]; ok {
+			continue
+		}
+		seen[text] = struct{}{}
+		out = append(out, text)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if len(out[i]) != len(out[j]) {
+			return len(out[i]) > len(out[j])
+		}
+		return out[i] < out[j]
+	})
+	return out
+}
+
+func maskableSecret(secret string) bool {
+	if secret == "" || secret == SecretMask {
+		return false
+	}
+	for _, r := range secret {
+		if r != '*' {
+			return true
+		}
+	}
+	return false
+}
+
+func secretString(root reflect.Value, index []int) string {
+	v, ok := walk.Lookup(root, index)
+	if !ok || !v.IsValid() {
+		return ""
+	}
+	for v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface {
+		if v.IsNil() {
+			return ""
+		}
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.String {
+		return ""
+	}
+	return v.String()
+}
+
+func validateGroups(root reflect.Value, groups []group) []Problem {
+	var ps []Problem
+	for _, g := range groups {
+		err := callValidate(groupValue(root, g))
+		ps = append(ps, problemsForValidate(err, g, root)...)
+	}
+	return ps
+}
+
+func groupValue(root reflect.Value, g group) reflect.Value {
+	if g.root {
+		return root
+	}
+	v, ok := walk.Lookup(root, g.index)
+	if !ok {
+		return reflect.Value{}
+	}
+	return v
+}
+
+func callValidate(v reflect.Value) error {
+	if !v.IsValid() {
+		return nil
+	}
+	if v.Kind() == reflect.Pointer {
+		if v.IsNil() {
+			return nil
+		}
+		if ok, err := invokeValidator(v); ok {
+			return err
+		}
+		v = v.Elem()
+	}
+	if ok, err := invokeValidator(v); ok {
+		return err
+	}
+	if v.CanAddr() {
+		if ok, err := invokeValidator(v.Addr()); ok {
+			return err
+		}
+	}
+	return nil
+}
+
+func invokeValidator(v reflect.Value) (bool, error) {
+	if !v.IsValid() || !v.CanInterface() {
+		return false, nil
+	}
+	val, ok := v.Interface().(Validator)
+	if !ok {
+		return false, nil
+	}
+	return true, val.Validate()
+}
+
 // notEmptyProblems reports fields whose resolved value is empty.
 // An unset field is empty unless a default or a value set in code filled it.
 // Nil slices and maps are empty, as are length zero. Pointers are followed.
@@ -302,72 +419,4 @@ func fileProblem(f *leaf, err error) Problem {
 		Msg:    err.Error(),
 		Err:    err,
 	}
-}
-
-func validateGroups(root reflect.Value, groups []group) []Problem {
-	var ps []Problem
-	for _, g := range groups {
-		var v reflect.Value
-		if g.root {
-			v = root
-		} else {
-			fv, ok := walk.Lookup(root, g.index)
-			if !ok {
-				continue
-			}
-			v = fv
-		}
-		err := callValidate(v)
-		if err == nil {
-			continue
-		}
-		var ce *Error
-		if errors.As(err, &ce) {
-			ps = append(ps, ce.Problems...)
-			continue
-		}
-		ps = append(ps, Problem{
-			Op:   OpValidate,
-			Env:  g.env,
-			Path: g.path,
-			Msg:  err.Error(),
-			Err:  err,
-		})
-	}
-	return ps
-}
-
-func callValidate(v reflect.Value) error {
-	if !v.IsValid() {
-		return nil
-	}
-	if v.Kind() == reflect.Pointer {
-		if v.IsNil() {
-			return nil
-		}
-		if ok, err := invokeValidator(v); ok {
-			return err
-		}
-		v = v.Elem()
-	}
-	if ok, err := invokeValidator(v); ok {
-		return err
-	}
-	if v.CanAddr() {
-		if ok, err := invokeValidator(v.Addr()); ok {
-			return err
-		}
-	}
-	return nil
-}
-
-func invokeValidator(v reflect.Value) (bool, error) {
-	if !v.IsValid() || !v.CanInterface() {
-		return false, nil
-	}
-	val, ok := v.Interface().(Validator)
-	if !ok {
-		return false, nil
-	}
-	return true, val.Validate()
 }

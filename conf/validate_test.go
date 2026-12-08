@@ -4,7 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/Izmno/groundwork/conf"
 )
@@ -503,5 +505,197 @@ func assertProblems(t *testing.T, err error, want ...string) {
 		if got[i] != want[i] {
 			t.Fatalf("problems = %q, want %q\n%v", got, want, err)
 		}
+	}
+}
+
+// errJoinBatch and errJoinPoll are the two checks a Validate method joined
+// into one return. Load used to keep that join as a single problem, so the
+// header undercounted and the second check had no "  - " bullet.
+var (
+	errJoinBatch = errors.New("batch size 5000 is outside 1..1000")
+	errJoinPoll  = errors.New("poll interval 1ms is below 10ms")
+)
+
+// joinRelay returns both checks and leaves a required variable unset.
+// The load error has to name all three, in one list.
+type joinRelay struct {
+	BatchSize    int           `default:"100"`
+	PollInterval time.Duration `default:"1s"`
+	Broker       string        `conf:"required"`
+}
+
+func (r joinRelay) Validate() error {
+	var errs []error
+	if r.BatchSize > 1000 {
+		errs = append(errs, errJoinBatch)
+	}
+	if r.PollInterval < 10*time.Millisecond {
+		errs = append(errs, errJoinPoll)
+	}
+	return errors.Join(errs...)
+}
+
+func TestValidateJoinIsSeparateProblems(t *testing.T) {
+	t.Parallel()
+	cfg, err := conf.Load[joinRelay](conf.Prefix("RELAY"), conf.FromMap(map[string]string{
+		"RELAY_BATCH_SIZE":    "5000",
+		"RELAY_POLL_INTERVAL": "1ms",
+	}))
+	if cfg.BatchSize != 5000 || cfg.PollInterval != time.Millisecond {
+		t.Fatalf("decoded cfg = %+v", cfg)
+	}
+	want := strings.Join([]string{
+		"conf: 3 problems",
+		"  - RELAY_BROKER (Broker): required variable is not set",
+		"  - RELAY (joinRelay): batch size 5000 is outside 1..1000",
+		"  - RELAY (joinRelay): poll interval 1ms is below 10ms",
+	}, "\n")
+	assertErrorText(t, err, want)
+	if !errors.Is(err, errJoinBatch) || !errors.Is(err, errJoinPoll) {
+		t.Fatalf("joined sentinels were dropped: %v", err)
+	}
+	for _, p := range conf.Problems(err) {
+		if strings.Contains(p.Msg, "\n") {
+			t.Fatalf("problem message still spans lines: %q", p.Msg)
+		}
+	}
+}
+
+type wrapJoin struct {
+	N int
+}
+
+func (wrapJoin) Validate() error {
+	return fmt.Errorf("limits: %w", errors.Join(errors.New("low"), errors.New("high")))
+}
+
+type mixJoin struct{}
+
+func (mixJoin) Validate() error {
+	return errors.Join(
+		&conf.Error{Problems: []conf.Problem{
+			{Op: conf.OpValidate, Env: "A", Path: "A", Msg: "low"},
+		}},
+		errors.New("plain"),
+	)
+}
+
+type wrappedConf struct{}
+
+func (wrappedConf) Validate() error {
+	return fmt.Errorf("check: %w", &conf.Error{Problems: []conf.Problem{
+		{Op: conf.OpValidate, Env: "A", Path: "N", Msg: "low"},
+	}})
+}
+
+type nilConfErr struct{}
+
+func (nilConfErr) Validate() error { return (*conf.Error)(nil) }
+
+var errSparseKept = errors.New("kept")
+
+type sparseJoin struct{}
+
+func (sparseJoin) Error() string { return "sparse" }
+
+func (sparseJoin) Unwrap() []error { return []error{nil, errSparseKept} }
+
+type sparseCfg struct{}
+
+func (sparseCfg) Validate() error { return sparseJoin{} }
+
+type emptyJoin struct{}
+
+func (emptyJoin) Error() string { return "empty join" }
+
+func (emptyJoin) Unwrap() []error { return nil }
+
+type emptyJoinCfg struct{}
+
+func (emptyJoinCfg) Validate() error { return emptyJoin{} }
+
+type codeError struct{ code int }
+
+func (e *codeError) Error() string { return "coded" }
+
+type codeCfg struct{}
+
+func (codeCfg) Validate() error {
+	return errors.Join(&codeError{code: 7}, errors.New("other"))
+}
+
+func TestValidateJoinShapes(t *testing.T) {
+	t.Parallel()
+
+	t.Run("wrapper around a join", func(t *testing.T) {
+		t.Parallel()
+		_, err := conf.Load[wrapJoin](conf.FromMap(map[string]string{"N": "1"}))
+		assertErrorText(t, err, strings.Join([]string{
+			"conf: 2 problems",
+			"  - wrapJoin: low",
+			"  - wrapJoin: high",
+		}, "\n"))
+	})
+
+	t.Run("join keeps a conf error and a plain error", func(t *testing.T) {
+		t.Parallel()
+		_, err := conf.Load[mixJoin](conf.FromMap(nil))
+		assertErrorText(t, err, strings.Join([]string{
+			"conf: 2 problems",
+			"  - A (A): low",
+			"  - mixJoin: plain",
+		}, "\n"))
+		ps := conf.Problems(err)
+		if len(ps) != 2 || ps[0].Op != conf.OpValidate || ps[0].Env != "A" || ps[1].Msg != "plain" {
+			t.Fatalf("problems = %#v", ps)
+		}
+	})
+
+	t.Run("wrapped conf error is copied", func(t *testing.T) {
+		t.Parallel()
+		_, err := conf.Load[wrappedConf](conf.FromMap(nil))
+		assertErrorText(t, err, "conf: 1 problem\n  - A (N): low")
+		ps := conf.Problems(err)
+		if len(ps) != 1 || ps[0].Path != "N" || ps[0].Msg != "low" {
+			t.Fatalf("problems = %#v", ps)
+		}
+	})
+
+	t.Run("nil conf error", func(t *testing.T) {
+		t.Parallel()
+		if _, err := conf.Load[nilConfErr](conf.FromMap(nil)); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("nil join element is skipped", func(t *testing.T) {
+		t.Parallel()
+		_, err := conf.Load[sparseCfg](conf.FromMap(nil))
+		assertErrorText(t, err, "conf: 1 problem\n  - sparseCfg: kept")
+		if !errors.Is(err, errSparseKept) {
+			t.Fatalf("sentinel dropped: %v", err)
+		}
+	})
+
+	t.Run("empty join is kept", func(t *testing.T) {
+		t.Parallel()
+		_, err := conf.Load[emptyJoinCfg](conf.FromMap(nil))
+		assertErrorText(t, err, "conf: 1 problem\n  - emptyJoinCfg: empty join")
+	})
+
+	t.Run("errors.As sees a joined type", func(t *testing.T) {
+		t.Parallel()
+		_, err := conf.Load[codeCfg](conf.FromMap(nil))
+		var got *codeError
+		if !errors.As(err, &got) || got == nil || got.code != 7 {
+			t.Fatalf("errors.As = %v, err = %v", got, err)
+		}
+	})
+}
+
+func assertErrorText(t *testing.T, err error, want string) {
+	t.Helper()
+	if err == nil || err.Error() != want {
+		t.Fatalf("error =\n%v\nwant\n%s", err, want)
 	}
 }

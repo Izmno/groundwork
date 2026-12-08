@@ -1,6 +1,7 @@
 package conf_test
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
@@ -106,6 +107,41 @@ func ExampleDotEnv() {
 	// # Opening time
 	// # type: HH:MM
 	// # APP_OPEN=
+}
+
+// ExampleLoad_fieldErrors reports each failed check on its own line.
+// FieldError names the Go field. Load prints the variable for the prefix
+// in use, so the same Validate works under a different prefix.
+func ExampleLoad_fieldErrors() {
+	cfg, err := conf.Load[serviceLimits](conf.Prefix("RELAY"), conf.FromMap(map[string]string{
+		"RELAY_BATCH_SIZE":    "5000",
+		"RELAY_POLL_INTERVAL": "1ms",
+	}))
+	fmt.Println(cfg.BatchSize)
+	fmt.Println(err)
+	// Output:
+	// 5000
+	// conf: 2 problems
+	//   - RELAY_BATCH_SIZE (BatchSize): batch size 5000 is outside 1..1000
+	//   - RELAY_POLL_INTERVAL (PollInterval): poll interval 1ms is below 10ms
+}
+
+// serviceLimits checks two fields without naming RELAY_ or any other prefix.
+// The same Validate works when the struct is loaded under a different one.
+type serviceLimits struct {
+	BatchSize    int           `default:"100"`
+	PollInterval time.Duration `default:"1s"`
+}
+
+func (s serviceLimits) Validate() error {
+	var errs []error
+	if s.BatchSize < 1 || s.BatchSize > 1000 {
+		errs = append(errs, conf.FieldErrorf("BatchSize", "batch size %d is outside 1..1000", s.BatchSize))
+	}
+	if s.PollInterval < 10*time.Millisecond {
+		errs = append(errs, conf.FieldErrorf("PollInterval", "poll interval %s is below 10ms", s.PollInterval))
+	}
+	return errors.Join(errs...)
 }
 
 func ExampleError() {
