@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"runtime/debug"
 )
@@ -96,13 +95,33 @@ func logFailure(logger *slog.Logger, err error) {
 	logger.Error("service failure", "err", err)
 }
 
+// joinErr returns cause, stop, or both. One non-nil error is returned as-is.
+// Two errors are joined with cause first, then the stop errors.
 func joinErr(cause, stop error) error {
-	switch {
-	case cause == nil:
-		return stop
-	case stop == nil:
-		return cause
+	return joinAll(cause, stop)
+}
+
+// joinAll reports one failure as itself and several as errors.Join.
+// errors.Join keeps a one-element result wrapped, so a lone Start, Stop, or
+// hook error would no longer be the error Run returned.
+func joinAll(errs ...error) error {
+	n := 0
+	var first error
+	for _, err := range errs {
+		if err == nil {
+			continue
+		}
+		n++
+		if first == nil {
+			first = err
+		}
+	}
+	switch n {
+	case 0:
+		return nil
+	case 1:
+		return first
 	default:
-		return fmt.Errorf("%w; shutdown errors: %w", cause, stop)
+		return errors.Join(errs...)
 	}
 }
