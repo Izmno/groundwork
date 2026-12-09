@@ -538,21 +538,6 @@ func TestOSSignal(t *testing.T) {
 	}
 }
 
-func TestExitCode(t *testing.T) {
-	t.Parallel()
-	if code := exitCode(nil); code != 1 {
-		t.Fatalf("nil fn code %d", code)
-	}
-	code := exitCode(func(context.Context, *App) error { return errors.New("x") }, WithLogger(quiet()))
-	if code != 1 {
-		t.Fatalf("code %d", code)
-	}
-	code = exitCode(func(context.Context, *App) error { return nil }, WithLogger(quiet()))
-	if code != 0 {
-		t.Fatalf("code %d", code)
-	}
-}
-
 func TestStateConcurrent(t *testing.T) {
 	t.Parallel()
 	a := New(WithoutSignals(), WithLogger(quiet()))

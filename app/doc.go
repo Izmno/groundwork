@@ -23,15 +23,23 @@
 // is stopped.
 //
 // Packages that integrate a component should return an Option. The option
-// adds services and hooks, so a main function can enable them in one line:
+// adds services and hooks. Load configuration first, then pass options that
+// use it to New. Run returns to the caller, which chooses the log line and
+// the exit code:
 //
 //	func main() {
-//	    app.Main(func(ctx context.Context, a *app.App) error {
-//	        cfg, err := conf.Load[Config]()
-//	        if err != nil {
-//	            return err
-//	        }
-//	        return a.Run(ctx)
-//	    }, postgres.Enable(cfg), httpserver.Enable(cfg))
+//		if err := run(); err != nil {
+//			slog.Error("exiting", "err", err)
+//			os.Exit(1)
+//		}
+//	}
+//
+//	func run() error {
+//		cfg, err := conf.Load[Config]()
+//		if err != nil {
+//			return err
+//		}
+//		a := app.New(postgres.Enable(cfg), httpserver.Enable(cfg))
+//		return a.Run(context.Background())
 //	}
 package app
