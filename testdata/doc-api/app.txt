@@ -1,0 +1,29 @@
+var ErrNilContext = errors.New("app: nil context")
+var ErrRunning = errors.New("app: run is already in progress")
+var ErrStartupAborted = errors.New("app: startup aborted")
+var ErrStopAbandoned = errors.New("still running after stop grace")
+func Fail(ctx context.Context, err error)
+func Go(ctx context.Context, fn func() error)
+func Logger(ctx context.Context) *slog.Logger
+func Main(fn func(context.Context, *App) error, opts ...Option)
+type App struct{ ... }
+    func New(opts ...Option) *App
+type Hook func(context.Context) error
+type Option func(*App)
+    func WithDrainDelay(d time.Duration) Option
+    func WithLogger(logger *slog.Logger) Option
+    func WithService(svc Service) Option
+    func WithSignals(sigs ...os.Signal) Option
+    func WithStartTimeout(d time.Duration) Option
+    func WithStopTimeout(d time.Duration) Option
+    func WithoutSignals() Option
+type PanicError struct{ ... }
+type Service interface{ ... }
+    func FromCloseFunc(name string, fn func()) Service
+    func FromCloser(name string, c io.Closer) Service
+    func FromContextCloser(name string, fn func(context.Context) error) Service
+    func RunFunc(name string, fn func(context.Context) error) Service
+type State int32
+    const StateCreated State = iota ...
+type StopTimeouter interface{ ... }
+type StopTimouter = StopTimeouter

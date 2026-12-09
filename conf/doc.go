@@ -1,24 +1,38 @@
-// Package conf loads process configuration from environment variables into a
-// Go struct. The struct is the schema: field names, types, and struct tags
-// describe every variable. There is no separate config file format.
+// Package conf loads environment variables into a Go struct.
+//
+//	type Config struct {
+//		Port     int           `default:"8080"`
+//		LogLevel slog.Level    `default:"info"`
+//		Timeout  time.Duration `default:"5s"`
+//		DB       struct {
+//			URL string `conf:"required,secret"`
+//		}
+//	}
+//	// A set ORDERS_PORT overrides the default. ORDERS_DB_URL is required.
+//	cfg, err := conf.Load[Config](conf.Prefix("orders"))
+//	if err != nil {
+//		log.Fatal(err)
+//	}
+//
+// ORDERS_DB_URL is required. When it is unset, Load returns:
+//
+//	conf: 1 problem
+//	  - ORDERS_DB_URL (DB.URL): required variable is not set
+//
+// Setting ORDERS_PORT=9090 and ORDERS_DB_URL=postgres://db/orders yields port 9090,
+// log level INFO, a timeout of 5s, and that URL. The log level and the timeout
+// keep their defaults.
 //
 // # Names
 //
-// The environment variable for a field is an optional global prefix plus one
-// segment per struct level, joined with underscores and uppercased.
+// The variable name is the prefix plus the field path, in UPPER_SNAKE_CASE.
+// Prefix("orders") and the field DB.URL become ORDERS_DB_URL.
 //
-//	conf.Prefix("ORDERS") + field HTTP.ReadHeaderTimeout
-//	    -> ORDERS_HTTP_READ_HEADER_TIMEOUT
+// env:"NAME" replaces this field's segment. Parents and the prefix stay.
+// env:"/NAME" uses NAME exactly, with no prefix and no parents.
 //
-// A segment is the Go field name split on camel case. Acronyms stay together
-// (HTTPServer -> HTTP_SERVER, ReadHeaderTimeout -> READ_HEADER_TIMEOUT). An
-// all-caps run is split only when it is a sequence of well-known acronyms
-// such as DB, URL, HTTP, ID, or API (DBURL -> DB_URL). Anything else is left
-// intact; set the env tag when the guess is wrong. A trailing plural "s" stays
-// on the acronym (IDs -> IDS).
-//
-// The prefix is uppercased and hyphens become underscores. It is not split on
-// camel case, so pass "ORDERS" or "orders", not "orderService".
+// The prefix is uppercased and hyphens become underscores. Pass "orders" or
+// "ORDERS", not a multi-word name such as "orderService".
 //
 // # Tags
 //
@@ -43,22 +57,36 @@
 //
 // # Values
 //
+// A set variable wins, then default, then the zero value.
+//
+// required fails when the variable is unset. false, 0, and "" are present
+// when the variable is set, so they satisfy required. A default does not.
+//
+// secret masks the value in errors and in Explain, and also reads NAME_FILE
+// when the variable is unset. The file's trailing newlines are removed. When
+// both are set, the variable wins, even if it is empty.
+//
+// Defaults fill fields that are still zero, so a value set in code before
+// LoadInto or ApplyDefaults is preserved. There is no way to tell a deliberate
+// zero from an unset field; that is the usual Go limitation.
+//
 // Load reads the process environment. Tests should pass FromMap or FromLookup
 // so cases can run in parallel without mutating the process.
 //
-// A required field must be present in the environment. Zero values are valid:
-// false, 0, and an empty string all count as set. A default does not satisfy
-// required.
+// Load gathers every problem and returns one error.
 //
-// Defaults fill fields that are still zero, so a value set in code before
-// LoadInto or ApplyDefaults is preserved. ApplyDefaults is exported for
-// constructors that want those defaults without reading the environment.
-// There is no way to tell a deliberate zero from an unset field; that is the
-// usual Go limitation.
+// # Acronyms
 //
-// secret masks the value in errors and in Explain, and also reads NAME_FILE
-// when NAME itself is unset. The file's trailing newlines are removed. When
-// both are set, the variable wins.
+// A segment is the Go field name split on camel case. Acronyms stay together
+// (HTTPServer -> HTTP_SERVER, ReadHeaderTimeout -> READ_HEADER_TIMEOUT). An
+// all-caps run is split only when it is a sequence of well-known acronyms
+// such as DB, URL, HTTP, ID, or API (DBURL -> DB_URL). Anything else is left
+// intact; set the env tag when the guess is wrong. A trailing plural "s" stays
+// on the acronym (IDs -> IDS).
+//
+// The prefix is not split on camel case.
+//
+// # Empty values
 //
 // notempty rejects an empty result. It is valid on a string, a slice, a map,
 // or a pointer to one of those, and rejected on every other kind, including a
@@ -83,6 +111,8 @@
 // and notempty is not also reported. The empty problem does not include the
 // value. Secret fields are marked secret so callers do not print one.
 // ApplyDefaults does not enforce notempty, required, or Validate.
+//
+// # Types
 //
 // Supported field types are the basic kinds, time.Duration, time.Time
 // (RFC3339, fractional seconds allowed), url.URL and *url.URL, slog.Level,

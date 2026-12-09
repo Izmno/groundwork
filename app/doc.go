@@ -23,15 +23,36 @@
 // is stopped.
 //
 // Packages that integrate a component should return an Option. The option
-// adds services and hooks, so a main function can enable them in one line:
+// adds services and hooks, so main passes that option to Main or New. Define
+// the option in the integration package. This module's example is the
+// newcomer path plus a local Option:
 //
 //	func main() {
-//	    app.Main(func(ctx context.Context, a *app.App) error {
-//	        cfg, err := conf.Load[Config]()
-//	        if err != nil {
-//	            return err
-//	        }
-//	        return a.Run(ctx)
-//	    }, postgres.Enable(cfg), httpserver.Enable(cfg))
+//		app.Main(func(ctx context.Context, a *app.App) error {
+//			cfg, err := conf.Load[Config](conf.Prefix("orders"))
+//			if err != nil {
+//				return err
+//			}
+//			slog.Info("orders", "port", cfg.Port)
+//			return a.Run(ctx)
+//		}, worker())
+//	}
+//	// worker is a local Option.
+//	func worker() app.Option {
+//		return func(a *app.App) {
+//			a.Add(app.RunFunc("worker", func(ctx context.Context) error {
+//				<-ctx.Done()
+//				return nil
+//			}))
+//		}
+//	}
+//	// Config is the service configuration.
+//	type Config struct {
+//		Port     int           `default:"8080"`
+//		LogLevel slog.Level    `default:"info"`
+//		Timeout  time.Duration `default:"5s"`
+//		DB       struct {
+//			URL string `conf:"required,secret"`
+//		}
 //	}
 package app

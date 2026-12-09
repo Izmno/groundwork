@@ -1,0 +1,30 @@
+const SecretMask = "*****"
+func ApplyDefaults(dst any) error
+func DotEnv[T any](opts ...Option) (string, error)
+func Explain(v any, opts ...Option) (string, error)
+func FieldError(field string, err error) error
+func FieldErrorf(field, format string, args ...any) error
+func Load[T any](opts ...Option) (T, error)
+func LoadInto(dst any, opts ...Option) error
+func Markdown[T any](opts ...Option) (string, error)
+func MustLoad[T any](opts ...Option) T
+type Binding struct{ ... }
+    func Inspect(v any, opts ...Option) ([]Binding, error)
+type Error struct{ ... }
+type Field struct{ ... }
+    func Describe[T any](opts ...Option) ([]Field, error)
+type LookupFunc func(key string) (value string, ok bool)
+type Op string
+    const OpTag Op = "tag" ...
+type Option func(*settings)
+    func FromLookup(fn LookupFunc) Option
+    func FromMap(m map[string]string) Option
+    func Prefix(prefix string) Option
+    func Strict() Option
+    func WithDecoder[T any](fn func(string) (T, error)) Option
+type Problem struct{ ... }
+    func Problems(err error) []Problem
+type Source string
+    const SourceEnv Source = "env" ...
+type TypeNamer interface{ ... }
+type Validator interface{ ... }
