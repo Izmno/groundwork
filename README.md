@@ -4,19 +4,28 @@
 
 The groundwork for Go services: struct-driven environment configuration and a graceful process lifecycle.
 
-`main` stays short. The config is a Go struct. The process is a list of parts that start in order and stop in reverse, including when something fails.
+`main` stays short. Configuration is one struct. `app` runs the process and stops it again.
 
 ```go
 func main() {
-    app.Main(func(ctx context.Context, a *app.App) error {
-        cfg, err := conf.Load[Config](conf.Prefix("ORDERS"))
-        if err != nil {
-            return err
-        }
-        a.Add(httpServer(cfg))
-        a.Add(app.RunFunc("worker", worker))
-        return a.Run(ctx)
-    })
+	app.Main(func(ctx context.Context, a *app.App) error {
+		cfg, err := conf.Load[Config](conf.Prefix("orders"))
+		if err != nil {
+			return err
+		}
+		// use cfg
+		slog.Info("orders", "port", cfg.Port)
+		return a.Run(ctx)
+	})
+}
+
+type Config struct {
+	Port     int           `default:"8080"`
+	LogLevel slog.Level    `default:"info"`
+	Timeout  time.Duration `default:"5s"`
+	DB       struct {
+		URL string `conf:"required,secret"`
+	}
 }
 ```
 
@@ -30,52 +39,66 @@ go get github.com/Izmno/groundwork
 
 ## conf
 
-`conf` loads environment variables into a struct. The struct is the schema.
+`conf` loads environment variables into a struct: one struct, one call, one error.
 
 ```go
 type Config struct {
-    HTTP struct {
-        Addr string `env:"ADDR" default:":8080" desc:"Listen address"`
-    }
-    DB struct {
-        URL string `conf:"required,secret" desc:"Postgres URL"`
-    }
-    Region string `env:"/AWS_REGION" desc:"Absolute name, prefix ignored"`
+	Port     int           `default:"8080"`
+	LogLevel slog.Level    `default:"info"`
+	Timeout  time.Duration `default:"5s"`
+	DB       struct {
+		URL string `conf:"required,secret"`
+	}
+}
+
+cfg, err := conf.Load[Config](conf.Prefix("orders"))
+if err != nil {
+	log.Fatal(err)
 }
 ```
 
-```go
-cfg, err := conf.Load[Config](conf.Prefix("ORDERS"))
-```
+```shell
+ORDERS_PORT=9090 ORDERS_DB_URL=postgres://db/orders ./orders
+Port 9090
+LogLevel INFO
+Timeout 5s
+DB URL postgres://db/orders
 
-That reads `ORDERS_HTTP_ADDR`, `ORDERS_DB_URL`, and `AWS_REGION`.
-
-Names are the prefix plus one segment per struct level, joined with `_` and uppercased. A segment is the field name split on camel case. Acronyms stay whole: `HTTPServer` becomes `HTTP_SERVER`, `ReadHeaderTimeout` becomes `READ_HEADER_TIMEOUT`. An all-caps run is split only when it is made of well-known acronyms (`DBURL` becomes `DB_URL`). Set the `env` tag when the guess is wrong.
-
-| Tag | Meaning |
-| --- | --- |
-| `env:"NAME"` | Replace this field's segment. Parents and the prefix stay. |
-| `env:"/NAME"` | Use `NAME` exactly. |
-| `env:"-"` | Skip the field. |
-| `env:",inline"` | Nested struct adds no segment. Anonymous embedded structs already do this. |
-| `default:"..."` | Used only while the field is still the zero value. |
-| `conf:"required,notempty,secret"` | Behavior flags. `required` means the variable is present, including an empty value. `notempty` rejects an empty string or a slice or map with no elements. `secret` masks the value and also reads `NAME_FILE`. |
-| `desc:"..."` | Text for `Describe`, `Markdown`, and `DotEnv`. |
-| `sep` and `kv` | Separators for slices and maps. Defaults are `,` and `:`. |
-
-`false`, `0`, and `""` are present when the variable is set, so they satisfy `required`. `notempty` is a separate check on the loaded value. An unset field is empty unless a default or a value set in code filled it. A non-empty default satisfies `notempty` and still does not satisfy `required`. A string of spaces is not empty. For a secret, the variable wins over `NAME_FILE` even when it is empty. A file that is empty after trailing newlines are removed fails `notempty`, and that problem does not include the value. Values you set in code before `LoadInto` survive, because defaults only fill zeros. `ApplyDefaults` fills those same defaults without reading the environment, and does not enforce `required` or `notempty`.
-
-Supported types: basic kinds, `time.Duration`, `time.Time` (RFC3339), `url.URL`, `slog.Level`, slices, maps, pointers, `encoding.TextUnmarshaler`, and decoders registered with `WithDecoder`. A type can implement `ConfType() string` to choose the name shown in generated docs, for example `HH:MM` or `json|text`.
-
-`Load` gathers every problem and returns one error:
-
-```text
-conf: 2 problems
-  - ORDERS_HTTP_PORT (HTTP.Port): cannot parse "nope" as int: strconv.ParseInt: parsing "nope": invalid syntax
+./orders
+conf: 1 problem
   - ORDERS_DB_URL (DB.URL): required variable is not set
 ```
 
-Tests pass `conf.FromMap` so they do not touch the process environment and can run in parallel. `conf.Strict()` reports variables under the prefix that match no field. `Describe`, `Explain`, `Markdown`, and `DotEnv` use the same names as `Load`. `Markdown` and `DotEnv` list `notempty` next to `required` and `secret`, and for a secret they also name `NAME_FILE`. Type names are written for operators (`duration (e.g. 300ms)`, `list of string separated by ","`) rather than as Go types.
+- **Names:** prefix + field path in `UPPER_SNAKE_CASE` (`DB.URL` → `ORDERS_DB_URL`). Override one with `env:"NAME"`.
+- **Values:** a set variable wins, then `default`, then the zero value.
+- **`required`** fails when the variable is unset. **`secret`** masks the value in errors and also reads `NAME_FILE`.
+- **Mistakes fail loudly:** every problem is reported at once, at startup.
+
+## Going further
+
+### Testing with a map source
+
+Tests call `Load` with `FromMap` and the same prefix as the program. The map replaces the process environment for that call, so a test does not change variables for anything else and can run in parallel.
+
+### Checking the schema in a test
+
+`Describe` lists every variable `Load` would read. A test can assert on the names, defaults, and flags.
+
+### Validation
+
+Add `Validate() error` on a configured type. `Load` calls it after values are decoded and reports the error with any other problems.
+
+### Generating docs
+
+`Markdown` renders a table of the variables. `DotEnv` renders a `.env.example`. Both use the same names as `Load`.
+
+### Custom types
+
+`WithDecoder` registers a parser for a Go type. A type can instead implement `encoding.TextUnmarshaler`. `Load` uses that parser for the field.
+
+### Strict mode
+
+`Strict` reports variables under the prefix that match no field, which catches typos. With no prefix, use it together with `FromMap`. The process environment contains many unrelated names.
 
 ## app
 
@@ -84,15 +107,17 @@ A `Service` starts and, later, stops. `Start` returns when the service is ready;
 A connection whose `Close` returns nothing, and a producer that flushes until the stop deadline:
 
 ```go
-a.Add(app.FromCloseFunc("broker", conn.Close))
-a.Add(app.FromContextCloser("producer", func(ctx context.Context) error {
-    select {
-    case <-acks:
-        return nil
-    case <-ctx.Done():
-        return ctx.Err()
-    }
-}))
+func register(a *app.App, conn interface{ Close() }, acks <-chan struct{}) {
+	a.Add(app.FromCloseFunc("broker", conn.Close))
+	a.Add(app.FromContextCloser("producer", func(ctx context.Context) error {
+		select {
+		case <-acks:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}))
+}
 ```
 
 `WithStartTimeout` limits how long each `Start` and startup hook may take. The context passed to `Start` ends with that deadline, so a goroutine that should keep running derives its own with `context.WithoutCancel`. `RunFunc` already does. A `Start` that misses the deadline and later returns nil is stopped.
@@ -104,15 +129,17 @@ A `Stop` that is still running at its deadline is a timeout (`context.DeadlineEx
 `Run` returns when the context is canceled, `SIGINT`/`SIGTERM` arrives, or a service fails. Signals are watched from the start of `Run`, so a signal or a canceled context during startup cancels the in-flight `Start` or hook, stops services that already started, and returns `ErrStartupAborted`. After the app is running, those same events are a clean shutdown. Failure includes a runner's error, a recovered panic, and `app.Fail` / `app.Go`. A second signal exits the process. `WithDrainDelay` moves the state to `draining` before anything is stopped, which is the hook a readiness probe would use. Canceling the context or a signal during that wait ends it early; the request that started the shutdown does not. `State()` reports the phase. The context passed to `Stop` keeps the caller's values and is not already canceled.
 
 ```go
-a := app.New(
-    app.WithStopTimeout(20*time.Second),
-    app.WithDrainDelay(5*time.Second),
-)
-a.Add(app.RunFunc("worker", func(ctx context.Context) error {
-    <-ctx.Done()
-    return nil
-}))
-return a.Run(ctx)
+func run(ctx context.Context) error {
+	a := app.New(
+		app.WithStopTimeout(20*time.Second),
+		app.WithDrainDelay(5*time.Second),
+	)
+	a.Add(app.RunFunc("worker", func(ctx context.Context) error {
+		<-ctx.Done()
+		return nil
+	}))
+	return a.Run(ctx)
+}
 ```
 
 An integration package returns an `app.Option` and registers its service inside it, so `main` can enable it in one argument to `app.Main` or `app.New`.

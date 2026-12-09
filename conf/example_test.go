@@ -3,24 +3,156 @@ package conf_test
 import (
 	"errors"
 	"fmt"
+	"log/slog"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/Izmno/groundwork/conf"
 )
 
-func ExampleLoad() {
-	type config struct {
-		Port  int  `default:"8080" desc:"HTTP port"`
-		Debug bool `desc:"Verbose logging"`
+// Example loads Config with Prefix("orders").
+// A map stands in for the process environment. The second load omits
+// ORDERS_DB_URL and prints the error.
+func Example() {
+	type Config struct {
+		Port     int           `default:"8080"`
+		LogLevel slog.Level    `default:"info"`
+		Timeout  time.Duration `default:"5s"`
+		DB       struct {
+			URL string `conf:"required,secret"`
+		}
 	}
-	cfg, err := conf.Load[config](conf.Prefix("APP"), conf.FromMap(map[string]string{
-		"APP_PORT": "9090",
+
+	cfg, err := conf.Load[Config](conf.Prefix("orders"), conf.FromMap(map[string]string{
+		"ORDERS_DB_URL": "postgres://db/orders",
+		"ORDERS_PORT":   "9090",
+	}))
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	fmt.Println("Port", cfg.Port)
+	fmt.Println("LogLevel", cfg.LogLevel)
+	fmt.Println("Timeout", cfg.Timeout)
+	fmt.Println("DB URL", cfg.DB.URL)
+
+	_, err = conf.Load[Config](conf.Prefix("orders"), conf.FromMap(nil))
+	fmt.Println(err)
+	// Output:
+	// Port 9090
+	// LogLevel INFO
+	// Timeout 5s
+	// DB URL postgres://db/orders
+	// conf: 1 problem
+	//   - ORDERS_DB_URL (DB.URL): required variable is not set
+}
+
+// ExampleLoad_testing loads Config from FromMap.
+// The process environment is not read or written.
+func ExampleLoad_testing() {
+	type Config struct {
+		Port     int           `default:"8080"`
+		LogLevel slog.Level    `default:"info"`
+		Timeout  time.Duration `default:"5s"`
+		DB       struct {
+			URL string `conf:"required,secret"`
+		}
+	}
+	before := strings.Join(os.Environ(), "\n")
+	cfg, err := conf.Load[Config](conf.Prefix("orders"), conf.FromMap(map[string]string{
+		"ORDERS_PORT":   "9090",
+		"ORDERS_DB_URL": "postgres://db/orders",
 	}))
 	fmt.Println(err)
-	fmt.Println(cfg.Port, cfg.Debug)
+	fmt.Println(cfg.Port, cfg.LogLevel, cfg.Timeout, cfg.DB.URL)
+	fmt.Println(before == strings.Join(os.Environ(), "\n"))
 	// Output:
 	// <nil>
-	// 9090 false
+	// 9090 INFO 5s postgres://db/orders
+	// true
+}
+
+// ExampleDescribe lists the variables for Config under Prefix("orders").
+func ExampleDescribe() {
+	type Config struct {
+		Port     int           `default:"8080"`
+		LogLevel slog.Level    `default:"info"`
+		Timeout  time.Duration `default:"5s"`
+		DB       struct {
+			URL string `conf:"required,secret"`
+		}
+	}
+	fields, err := conf.Describe[Config](conf.Prefix("orders"))
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	for _, f := range fields {
+		fmt.Printf("%s (%s)", f.Env, f.Path)
+		if f.Required {
+			fmt.Print(" required")
+		}
+		if f.Secret {
+			fmt.Print(" secret")
+		}
+		if f.HasDefault {
+			fmt.Printf(" default=%s", f.Default)
+		}
+		fmt.Println()
+	}
+	// Output:
+	// ORDERS_PORT (Port) default=8080
+	// ORDERS_LOG_LEVEL (LogLevel) default=info
+	// ORDERS_TIMEOUT (Timeout) default=5s
+	// ORDERS_DB_URL (DB.URL) required secret
+}
+
+// portPolicy is the value checked by ExampleValidator.
+type portPolicy struct {
+	Port int `default:"8080"`
+}
+
+func (p portPolicy) Validate() error {
+	if p.Port < 1024 {
+		return conf.FieldErrorf("Port", "port %d is below 1024", p.Port)
+	}
+	return nil
+}
+
+// ExampleValidator reports a Validate error from Load.
+func ExampleValidator() {
+	_, err := conf.Load[portPolicy](conf.FromMap(map[string]string{
+		"PORT": "80",
+	}))
+	fmt.Println(err)
+	// Output:
+	// conf: 1 problem
+	//   - PORT (Port): port 80 is below 1024
+}
+
+// ExampleWithDecoder decodes a struct field with WithDecoder.
+func ExampleWithDecoder() {
+	type point struct{ X, Y int }
+	type config struct {
+		Origin point
+	}
+	cfg, err := conf.Load[config](
+		conf.FromMap(map[string]string{"ORIGIN": "3,4"}),
+		conf.WithDecoder[point](func(s string) (point, error) {
+			var p point
+			_, err := fmt.Sscanf(s, "%d,%d", &p.X, &p.Y)
+			if err != nil {
+				return point{}, err
+			}
+			return p, nil
+		}),
+	)
+	fmt.Println(err)
+	fmt.Printf("%d,%d\n", cfg.Origin.X, cfg.Origin.Y)
+	// Output:
+	// <nil>
+	// 3,4
 }
 
 func ExampleExplain() {
@@ -41,23 +173,6 @@ func ExampleExplain() {
 	// <nil>
 	// [default] APP_PORT (Port) = 8080
 	// [env] APP_NAME (Name) = "orders"
-}
-
-func ExampleLoad_notEmpty() {
-	type config struct {
-		URL     string   `conf:"required,notempty"`
-		Brokers []string `conf:"notempty"`
-	}
-	// An empty variable is present, so required passes and notempty fails.
-	_, err := conf.Load[config](conf.FromMap(map[string]string{
-		"URL":     "",
-		"BROKERS": "",
-	}))
-	fmt.Println(err)
-	// Output:
-	// conf: 2 problems
-	//   - URL (URL): value is empty
-	//   - BROKERS (Brokers): value is empty
 }
 
 type clock string

@@ -14,6 +14,11 @@ import (
 // Load decodes T from the environment, or from the source selected by opts.
 // T must be a struct, not a pointer. On error the returned value may be
 // partially filled; always check the error before using it.
+//
+// A set variable wins, then default, then the zero value. required fails when
+// its variable is unset. notempty fails when the loaded value is empty.
+// secret masks the value in errors and also reads NAME_FILE. Every problem
+// is returned together.
 func Load[T any](opts ...Option) (T, error) {
 	var zero T
 	typ := reflect.TypeOf((*T)(nil)).Elem()

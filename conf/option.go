@@ -59,7 +59,12 @@ func newSettings(opts []Option) (*settings, error) {
 
 // Prefix sets the segment added in front of every relative variable name.
 // "orders" and "ORDERS" both become ORDERS. Hyphens become underscores.
-// An absolute env name (env:"/NAME") ignores the prefix.
+// The prefix is not split on camel case, so pass "orders", not "orderService".
+//
+// Each field then adds its path in UPPER_SNAKE_CASE. DB.URL becomes DB_URL.
+// A field name splits on changes in case. Well-known acronyms stay whole:
+// HTTPServer becomes HTTP_SERVER and DBURL becomes DB_URL. Override one
+// segment with env:"NAME". An absolute name (env:"/NAME") ignores the prefix.
 func Prefix(prefix string) Option {
 	return func(s *settings) { s.prefix = prefix }
 }
