@@ -77,7 +77,9 @@ func TestFromContextCloserRejectsNil(t *testing.T) {
 	if err := svc.Stop(context.Background()); err == nil || err.Error() != "nil closer" {
 		t.Fatalf("Stop error = %v", err)
 	}
-	err := New(WithoutSignals(), WithLogger(quiet()), WithService(svc)).Run(context.Background())
+	a := New(WithoutSignals(), WithLogger(quiet()))
+	a.Add(svc)
+	err := a.Run(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "nil closer") {
 		t.Fatalf("Run error = %v", err)
 	}
@@ -250,7 +252,9 @@ func TestFromCloseFuncRejectsNil(t *testing.T) {
 	if err := svc.Stop(context.Background()); err == nil || err.Error() != "nil closer" {
 		t.Fatalf("Stop error = %v", err)
 	}
-	err := New(WithoutSignals(), WithLogger(quiet()), WithService(svc)).Run(context.Background())
+	a := New(WithoutSignals(), WithLogger(quiet()))
+	a.Add(svc)
+	err := a.Run(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "nil closer") {
 		t.Fatalf("Run error = %v", err)
 	}

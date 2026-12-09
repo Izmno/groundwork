@@ -75,8 +75,10 @@ func New(opts ...Option) *App {
 	return a
 }
 
-// Add registers svc. Nil is rejected when Run starts, not here, so a caller
-// that builds a list can still see the mistake as a returned error.
+// Add registers svc. Services start in registration order and stop in
+// reverse. Services added by options passed to New are registered when New
+// runs, so they come before any service added later with Add. Nil is rejected
+// when Run starts, not here.
 func (a *App) Add(svc Service) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
