@@ -18,7 +18,8 @@ func TestStartStopsWithTheTest(t *testing.T) {
 		})
 		return nil
 	}
-	a := app.New(app.WithoutSignals(), app.WithService(svc))
+	a := app.New(app.WithoutSignals())
+	a.Add(svc)
 	stop := apptest.Start(t, a)
 	if a.State() != app.StateRunning {
 		t.Fatalf("state %s", a.State())
@@ -35,7 +36,8 @@ func TestStartStopsWithTheTest(t *testing.T) {
 func TestCounts(t *testing.T) {
 	t.Parallel()
 	svc := &apptest.Service{}
-	a := app.New(app.WithoutSignals(), app.WithService(svc))
+	a := app.New(app.WithoutSignals())
+	a.Add(svc)
 	stop := apptest.Start(t, a)
 	stop()
 	if svc.Starts.Load() != 1 || svc.Stops.Load() != 1 {

@@ -9,9 +9,9 @@ import (
 	"time"
 )
 
-// Option configures an App. Packages that own a component should return an
-// Option from their Enable function and, inside it, call Add and the hook
-// methods. Later options run later. A nil option is ignored.
+// Option configures an App. A component package returns an Option from its
+// Enable function and, inside it, calls Add and the hook methods. Options are
+// applied by New, in argument order. A nil option is ignored.
 type Option func(*App)
 
 // Hook is a function invoked around startup or shutdown.
@@ -105,12 +105,6 @@ func WithSignals(sigs ...os.Signal) Option {
 // context instead. Canceling the context still shuts the app down.
 func WithoutSignals() Option {
 	return func(a *App) { a.signals = nil }
-}
-
-// WithService registers svc. It is equivalent to calling Add inside an Option,
-// which is what an Enable function usually does alongside its hooks.
-func WithService(svc Service) Option {
-	return func(a *App) { a.Add(svc) }
 }
 
 func defaultSignals() []os.Signal {

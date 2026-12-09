@@ -390,7 +390,8 @@ func TestNamesCloserAndRunFunc(t *testing.T) {
 		t.Fatal(serviceName(named("api")))
 	}
 	c := &memClose{}
-	a := New(WithoutSignals(), WithLogger(quiet()), WithService(FromCloser("db", c)))
+	a := New(WithoutSignals(), WithLogger(quiet()))
+	a.Add(FromCloser("db", c))
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if err := a.Run(ctx); err != nil {
@@ -399,7 +400,9 @@ func TestNamesCloserAndRunFunc(t *testing.T) {
 	if !c.closed {
 		t.Fatal("closer was not closed")
 	}
-	if err := New(WithoutSignals(), WithService(FromCloser("x", nil))).Run(context.Background()); err == nil {
+	a = New(WithoutSignals())
+	a.Add(FromCloser("x", nil))
+	if err := a.Run(context.Background()); err == nil {
 		t.Fatal("nil closer should fail start")
 	}
 }
