@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"log/slog"
+	"os"
 	"time"
 
 	"github.com/Izmno/groundwork/app"
@@ -20,16 +21,22 @@ type config struct {
 }
 
 func main() {
-	app.Main(func(ctx context.Context, a *app.App) error {
-		cfg, err := conf.Load[config](conf.Prefix("APP"))
-		if err != nil {
-			return err
-		}
-		a.Add(app.RunFunc("worker", func(ctx context.Context) error {
-			slog.Info("worker running", "addr", cfg.HTTP.Addr, "token_set", cfg.Token != "")
-			<-ctx.Done()
-			return nil
-		}))
-		return a.Run(ctx)
-	}, app.WithStopTimeout(15*time.Second))
+	if err := run(); err != nil {
+		slog.Error("exiting", "err", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	cfg, err := conf.Load[config](conf.Prefix("APP"))
+	if err != nil {
+		return err
+	}
+	a := app.New(app.WithStopTimeout(15 * time.Second))
+	a.Add(app.RunFunc("worker", func(ctx context.Context) error {
+		slog.Info("worker running", "addr", cfg.HTTP.Addr, "token_set", cfg.Token != "")
+		<-ctx.Done()
+		return nil
+	}))
+	return a.Run(context.Background())
 }

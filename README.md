@@ -8,15 +8,21 @@ The groundwork for Go services: struct-driven environment configuration and a gr
 
 ```go
 func main() {
-    app.Main(func(ctx context.Context, a *app.App) error {
-        cfg, err := conf.Load[Config](conf.Prefix("ORDERS"))
-        if err != nil {
-            return err
-        }
-        a.Add(httpServer(cfg))
-        a.Add(app.RunFunc("worker", worker))
-        return a.Run(ctx)
-    })
+    if err := run(); err != nil {
+        slog.Error("exiting", "err", err)
+        os.Exit(1)
+    }
+}
+
+func run() error {
+    cfg, err := conf.Load[Config](conf.Prefix("ORDERS"))
+    if err != nil {
+        return err
+    }
+    a := app.New()
+    a.Add(httpServer(cfg))
+    a.Add(app.RunFunc("worker", worker))
+    return a.Run(context.Background())
 }
 ```
 
@@ -115,7 +121,7 @@ a.Add(app.RunFunc("worker", func(ctx context.Context) error {
 return a.Run(ctx)
 ```
 
-An integration package returns an `app.Option` and registers its service inside it, so `main` can enable it in one argument to `app.Main` or `app.New`.
+An integration package returns an `app.Option` and registers its service inside it, so `main` can enable it in one argument to `app.New`.
 
 ## Layout
 

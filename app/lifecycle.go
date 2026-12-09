@@ -556,32 +556,3 @@ func reversed[T any](in []T) []T {
 	slices.Reverse(out)
 	return out
 }
-
-// Main is the body of main. It builds an App with opts, calls fn, and exits
-// the process. A nil error exits 0. Any error is logged and exits 1.
-// fn should register services and call Run.
-func Main(fn func(context.Context, *App) error, opts ...Option) {
-	os.Exit(exitCode(fn, opts...))
-}
-
-func exitCode(fn func(context.Context, *App) error, opts ...Option) int {
-	if fn == nil {
-		slog.Error("nil function passed to app.Main")
-		return 1
-	}
-	a := New(opts...)
-	if err := fn(context.Background(), a); err != nil {
-		a.loggerOrDefault().Error("exiting", "err", err)
-		return 1
-	}
-	return 0
-}
-
-func (a *App) loggerOrDefault() *slog.Logger {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.logger == nil {
-		return slog.Default()
-	}
-	return a.logger
-}
