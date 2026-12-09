@@ -79,20 +79,26 @@ Tests pass `conf.FromMap` so they do not touch the process environment and can r
 
 ## app
 
-A `Service` starts and, later, stops. `Start` returns when the service is ready; its work continues on its own goroutines. `Stop` returns when it has drained. `RunFunc` adapts a function that blocks until its context is canceled. `FromCloser` adapts an `io.Closer` and calls `Close() error` with no context. `FromContextCloser` passes the stop context, so the close can return when that deadline passes. `FromCloseFunc` adapts a `Close` that returns nothing. A `Shutdown(context.Context) error` or `Close(context.Context) error` method is passed to `FromContextCloser`.
+A `Service` starts and, later, stops. `Start` returns when the service is ready; its work continues on its own goroutines. `Stop` returns when it has drained. `RunFunc` adapts a function that blocks until its context is canceled. `SimpleService` builds a service from inline functions, so a small service does not need its own type. `StartFunc` is called by `Start` and `StopFunc` by `Stop`. A nil function does nothing and returns nil, and the zero value is a valid service that does nothing. `Name` is used in log lines and in start and stop errors. An empty name is reported as `service`.
 
-A connection whose `Close` returns nothing, and a producer that flushes until the stop deadline:
+`StartFunc` receives the context passed to `Start`. With a start timeout, that context has the deadline and is canceled when `Start` returns, so it can be used to become ready (for example to connect) and not for work that continues afterwards. `StopFunc` receives this service's stop context and deadline, which is not the context passed to `Start`. A method such as `Shutdown(context.Context) error` can be passed as `StopFunc`. `StopFunc` should return when that context is canceled. A call that is still running after the deadline and the extra wait is abandoned, and shutdown continues.
+
+Opening a client when the service starts, and closing it when the service stops:
 
 ```go
-a.Add(app.FromCloseFunc("broker", conn.Close))
-a.Add(app.FromContextCloser("producer", func(ctx context.Context) error {
-    select {
-    case <-acks:
-        return nil
-    case <-ctx.Done():
-        return ctx.Err()
-    }
-}))
+var db *sql.DB
+a.Add(app.SimpleService{
+    Name: "db",
+    StartFunc: func(ctx context.Context) (err error) {
+        if db, err = sql.Open("pgx", cfg.DB.URL); err != nil {
+            return err
+        }
+        return db.PingContext(ctx)
+    },
+    StopFunc: func(context.Context) error { return db.Close() },
+})
+
+a.Add(app.SimpleService{Name: "http", StopFunc: srv.Shutdown})
 ```
 
 `WithStartTimeout` limits how long each `Start` and startup hook may take. The context passed to `Start` ends with that deadline, so a goroutine that should keep running derives its own with `context.WithoutCancel`. `RunFunc` already does. A `Start` that misses the deadline and later returns nil is stopped.
