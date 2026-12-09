@@ -19,10 +19,17 @@ type envTag struct {
 	wasAbsent bool
 }
 
+// emptyEnvTagMsg is the problem text for a present env tag with no value.
+// env:",inline" stays valid, including when the name before the comma is blank.
+const emptyEnvTagMsg = `empty env tag; remove it, or use env:",inline" to flatten`
+
 func parseEnvTag(tag reflect.StructTag) (envTag, error) {
 	raw, ok := tag.Lookup("env")
 	if !ok {
 		return envTag{wasAbsent: true}, nil
+	}
+	if strings.TrimSpace(raw) == "" {
+		return envTag{}, errors.New(emptyEnvTagMsg)
 	}
 	if raw == "-" {
 		return envTag{skip: true}, nil
@@ -49,9 +56,6 @@ func parseEnvTag(tag reflect.StructTag) (envTag, error) {
 		if strings.Contains(opt, ",") || strings.Count(raw, ",") > 1 {
 			return envTag{}, fmt.Errorf("unknown env option in %q", raw)
 		}
-		return envTag{inline: true}, nil
-	}
-	if strings.TrimSpace(name) == "" {
 		return envTag{inline: true}, nil
 	}
 	seg, err := sanitizeEnv(name)
