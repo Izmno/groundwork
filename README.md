@@ -57,11 +57,15 @@ Names are the prefix plus one segment per struct level, joined with `_` and uppe
 | `env:"NAME"` | Replace this field's segment. Parents and the prefix stay. |
 | `env:"/NAME"` | Use `NAME` exactly. |
 | `env:"-"` | Skip the field. |
-| `env:",inline"` | Nested struct adds no segment. Anonymous embedded structs already do this. |
+| `env:",inline"` | Nested struct adds no segment. The name before the comma may be blank. Anonymous embedded structs already do this. |
 | `default:"..."` | Used only while the field is still the zero value. |
 | `conf:"required,notempty,secret"` | Behavior flags. `required` means the variable is present, including an empty value. `notempty` rejects an empty string or a slice or map with no elements. `secret` masks the value and also reads `NAME_FILE`. |
 | `desc:"..."` | Text for `Describe`, `Markdown`, and `DotEnv`. |
 | `sep` and `kv` | Separators for slices and maps. Defaults are `,` and `:`. |
+
+These `env` forms are a closed list: an absent tag, `env:"NAME"`, `env:"/NAME"`, `env:"-"`, and `env:",inline"`.
+
+Any other env value, including an empty one, is a tag problem.
 
 `false`, `0`, and `""` are present when the variable is set, so they satisfy `required`. `notempty` is a separate check on the loaded value. An unset field is empty unless a default or a value set in code filled it. A non-empty default satisfies `notempty` and still does not satisfy `required`. A string of spaces is not empty. For a secret, the variable wins over `NAME_FILE` even when it is empty. A file that is empty after trailing newlines are removed fails `notempty`, and that problem does not include the value. Values you set in code before `LoadInto` survive, because defaults only fill zeros. `ApplyDefaults` fills those same defaults without reading the environment, and does not enforce `required` or `notempty`.
 

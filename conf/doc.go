@@ -24,6 +24,10 @@
 //
 // The env tag is only the variable name. The conf tag is only behavior.
 // Keeping them apart leaves room for more behavior flags later.
+// The env tag is a closed list of five forms. When it is absent, the segment
+// comes from the Go field name, and an anonymous embedded struct is flattened.
+// The other four are env:"NAME", env:"/NAME", env:"-", and env:",inline".
+// The name before the comma in env:",inline" may be blank.
 //
 //	env:"NAME"     replace this field's own segment; parents and the prefix stay
 //	env:"/NAME"    use NAME exactly, with no prefix and no parents
@@ -34,6 +38,8 @@
 //	desc:"..."     text for Describe, Markdown, and DotEnv
 //	sep:","        separator for slices and for map pairs (default ",")
 //	kv:":"         separator between a map key and its value (default ":")
+//
+// Any other env value, including an empty one, is a tag problem.
 //
 // An anonymous embedded struct is flattened the same way as env:",inline".
 // Give it an env name when its fields should keep a segment.
