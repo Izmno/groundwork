@@ -10,6 +10,10 @@
 // Startup is simpler: the first Start error stops the sequence, and
 // everything that already started is stopped.
 //
+// A failed Start or Stop comes back as a [ServiceError]. Its text is
+// "<phase> <service>: <cause>", and the cause is still visible to errors.Is
+// and errors.As. Hook errors and errors passed to Fail are left as they are.
+//
 // Run blocks until the context is canceled, a signal arrives, or a service
 // fails. A signal or a canceled context during startup cancels the blocked
 // call and stops services that already started. The failure may be a Runner

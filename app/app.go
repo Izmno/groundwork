@@ -14,21 +14,6 @@ import (
 
 const defaultStopTimeout = 15 * time.Second
 
-// ErrNilContext is returned when Run is called with a nil context.
-var ErrNilContext = errors.New("app: nil context")
-
-// ErrRunning is returned when Run is called again before the previous call
-// returns. A later Run, after the previous one has finished, is allowed.
-var ErrRunning = errors.New("app: run is already in progress")
-
-// ErrStartupAborted is returned when a signal or a canceled Run context
-// interrupts a Start or a startup hook before the app reaches StateRunning.
-// Services that had already started are stopped first.
-//
-// A signal or a canceled context after the app is running is a clean
-// shutdown. Run returns nil in that case, unless Stop itself fails.
-var ErrStartupAborted = errors.New("app: startup aborted")
-
 // App is a process made of services and hooks.
 // Register everything before Run. Add during Run does not affect that Run.
 // Methods are safe to call from more than one goroutine; Run itself must not
@@ -128,9 +113,11 @@ func (a *App) setState(s State) { a.state.Store(int32(s)) }
 // or a signal, during that pause ends it and stopping continues. The cancel
 // or signal that started the shutdown does not shorten the pause.
 //
-// A clean shutdown returns nil. A service failure is returned as-is when
-// every Stop call succeeds, so errors.Is can see it. Stop errors are joined
-// onto that failure, and so is ErrStartupAborted.
+// A clean shutdown returns nil. A failed Start or Stop is a [*ServiceError]
+// whose cause errors.Is can still see. An error passed to Fail is returned
+// as-is when every Stop succeeds. When stopping also fails, Run joins the
+// original error with those stop errors. An aborted startup is
+// ErrStartupAborted, and a canceled Run context is wrapped with it.
 func (a *App) Run(ctx context.Context) (err error) {
 	if ctx == nil {
 		return ErrNilContext
@@ -197,13 +184,13 @@ func (a *App) snapshot() snapshot {
 func (s snapshot) validate() error {
 	for i, svc := range s.services {
 		if svc == nil {
-			return fmt.Errorf("app: nil service at index %d", i)
+			return fmt.Errorf("nil service at index %d", i)
 		}
 	}
 	for _, list := range [][]Hook{s.beforeStart, s.afterStart, s.beforeStop, s.afterStop} {
 		for _, h := range list {
 			if h == nil {
-				return errors.New("app: nil hook")
+				return errors.New("nil hook")
 			}
 		}
 	}
@@ -362,5 +349,5 @@ func (a *App) stopStarted(ctx, base context.Context, started []Service, cfg snap
 		errs = append(errs, err)
 	}
 	cfg.logger.Info("stopped")
-	return errors.Join(errs...)
+	return joinAll(errs...)
 }
